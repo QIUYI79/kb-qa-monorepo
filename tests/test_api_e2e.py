@@ -44,3 +44,24 @@ def test_chat_empty_question_422(api, tokens):
     """空 question 由 Pydantic 校验拦截，不能 500。"""
     r = api.post("/api/chat", json={"question": ""}, headers=tokens["alice"])
     assert r.status_code == 422, r.text[:200]
+
+
+def test_chat_agent_mode_e2e(api, tokens):
+    """显式强制 Agent 模式，覆盖 decide → MCP retrieve → finish → verifier。"""
+    r = api.post(
+        "/api/chat",
+        json={
+            "question": "CORS 和 CSRF 有什么区别？",
+            "top_k": 3,
+            "mode": "agent",
+        },
+        headers=tokens["alice"],
+    )
+    assert r.status_code == 200, r.text[:300]
+    body = r.json()
+    assert set(body) == {"answer", "citations", "bad_citations", "sources"}
+    assert body["answer"]
+    assert body["sources"], "Agent 模式必须至少检索到一条来源"
+    assert body["citations"], "Agent 模式必须给出可验证引用"
+    assert body["bad_citations"] == []
+    assert all(1 <= n <= len(body["sources"]) for n in body["citations"])

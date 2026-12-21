@@ -41,6 +41,21 @@ def _eval_node(node: ast.AST):
     raise ValueError(f"不支持的语法: {type(node).__name__}")
 
 
+def merge_numbered_hits(hits: list[dict], pool: list[dict]) -> list[dict]:
+    """Merge hits into a request-global citation pool and return numbered hits."""
+    seen = {h["chunk_id"]: i for i, h in enumerate(pool, start=1)}
+    out = []
+    for h in hits:
+        cid = h["chunk_id"]
+        if cid not in seen:
+            pool.append({"chunk_id": cid, "score": float(h["score"])})
+            seen[cid] = len(pool)
+        out.append({"n": seen[cid], "chunk_id": cid,
+                    "text": h["text"][:300],
+                    "score": round(h["score"], 4)})
+    return out
+
+
 def make_retrieve_tool(store, embedder, tenant_id: str, top_k: int = 3,
                        collected: list[dict] | None = None) -> Tool:
     """collected 是跨多次 retrieve 调用的全局编号池。
@@ -61,17 +76,7 @@ def make_retrieve_tool(store, embedder, tenant_id: str, top_k: int = 3,
 
         # 同步的 embed/query 放线程池：否则阻塞事件循环，wait_for 也切不断
         hits = await asyncio.to_thread(_sync_query)
-
-        seen = {h["chunk_id"]: i for i, h in enumerate(pool, start=1)}
-        out = []
-        for h in hits:
-            cid = h["chunk_id"]
-            if cid not in seen:
-                pool.append({"chunk_id": cid, "score": float(h["score"])})
-                seen[cid] = len(pool)
-            out.append({"n": seen[cid], "chunk_id": cid,
-                        "text": h["text"][:300],
-                        "score": round(h["score"], 4)})
+        out = merge_numbered_hits(hits, pool)
         return {"hits": out, "note": "引用时用 n 作为编号"}
 
     return Tool(
