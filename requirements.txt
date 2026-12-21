@@ -1,0 +1,5 @@
+# Install from the repository root:
+#   python -m pip install -r requirements.txt
+-r services/kb-qa/requirements.txt
+-e ./packages/agent_runtime
+-e ./agents/interview_agent

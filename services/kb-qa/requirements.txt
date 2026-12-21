@@ -9,16 +9,8 @@ bcrypt>=4.0
 requests
 mcp>=1.30,<2
 
-# 异步任务：版本必须锁死，不要写成 >=
-# 原因：celery 5.7 / kombu 5.7 用到了两项 Redis 6.2 才有的特性 ——
-#   kombu/transport/redis.py 的 REFRESH_BINDING 脚本里有 `ZADD ... GT`
-#   QoS.restore_visible 走 `ZRANGE ... BYSCORE`
-# 本地开发机是 Redis 5.0.14（Windows 社区移植版，官方已停更在 5.0），
-# 用 5.7 会在 worker 启动的 mingle 阶段直接 CRITICAL 退出：
-#   ResponseError: @user_script:5: ERR syntax error
-#   ResponseError: value is not an integer or out of range
-# 锁到 5.4 后本地可跑；容器里是 Redis 7，两条线都能满足。
-# Redis 7 在本地就位后，可以放开回 celery 5.7。
+# Keep Celery/Kombu pinned to 5.4.x for local Redis 5 compatibility.
+# Redis 7 can use Celery 5.7 later.
 celery[redis]==5.4.0
 kombu==5.4.2
 redis==5.0.8

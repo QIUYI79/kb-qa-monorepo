@@ -1,15 +1,30 @@
-.venv/
-__pycache__/
-*.pyc
+# Local environment and secrets
 .env
-chroma_db/
-data/files/
-.idea/
+services/kb-qa/.env
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
 .pytest_cache/
-kb.db
-_ask.py
-_ingest_to_chroma.py
-_check_parser.py
-ask.py
-login.py
-logs/
+.mypy_cache/
+.ruff_cache/
+
+# kb-qa runtime data
+services/kb-qa/chroma_db/
+services/kb-qa/kb.db
+services/kb-qa/data/files/
+services/kb-qa/logs/
+services/kb-qa/ask.py
+services/kb-qa/login.py
+services/kb-qa/_ask.py
+services/kb-qa/_check_parser.py
+services/kb-qa/_ingest_to_chroma.py
+
+# IDE
+.idea/
+.vscode/

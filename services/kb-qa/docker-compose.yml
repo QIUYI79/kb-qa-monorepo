@@ -1,0 +1,60 @@
+# 12-15 用：三个容器一键起（api / worker / redis）
+# 注意：本地 6379 已被 Windows 服务 redis 占用，所以宿主机侧映射到 6380
+services:
+  redis:
+    image: redis:7-alpine
+    ports:
+      # ══════ TODO 0：这行为什么是 6380:6379 而不是 6379:6379？ ══════
+      # 提示：docker compose up 报 "port is already allocated" 时，
+      #      你第一个该查的是宿主机谁占了这个端口。
+      - "6380:6379"
+    command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    volumes:
+      - redis_data:/data
+
+  api:
+    build: .
+    env_file: .env
+    environment:
+      # 容器内走服务名，不走 127.0.0.1 —— 容器的 localhost 是它自己
+      REDIS_URL: redis://redis:6379/0
+      # 四个斜杠 = 绝对路径 /app/kb.db
+      DATABASE_URL: sqlite:////app/kb.db
+    ports:
+      - "8000:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./kb.db:/app/kb.db
+      - ./chroma_db:/app/chroma_db
+      - ./data:/app/data
+
+  worker:
+    build: .
+    # Linux 下用默认 prefork 才能真并发；
+    # Windows 本地开发才需要 -P solo，容器里不要抄那个参数
+    command: ["celery", "-A", "app.workers.celery_app",
+              "worker", "--concurrency=2", "-l", "info"]
+    env_file: .env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      DATABASE_URL: sqlite:////app/kb.db
+    depends_on:
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_started
+    volumes:
+      # 与 api 共享同一份 chroma 目录，否则 worker 写入的块 api 查不到
+      - ./kb.db:/app/kb.db
+      - ./chroma_db:/app/chroma_db
+      - ./data:/app/data
+
+volumes:
+  redis_data:
