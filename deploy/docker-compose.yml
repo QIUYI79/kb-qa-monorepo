@@ -1,0 +1,53 @@
+services:
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6380:6379"
+    command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    volumes:
+      - redis_data:/data
+
+  kb-qa-api:
+    build:
+      context: ../services/kb-qa
+    env_file:
+      - ../services/kb-qa/.env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      DATABASE_URL: sqlite:////app/kb.db
+    ports:
+      - "8000:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+    volumes:
+      - ../services/kb-qa/kb.db:/app/kb.db
+      - ../services/kb-qa/chroma_db:/app/chroma_db
+      - ../services/kb-qa/data:/app/data
+
+  kb-qa-worker:
+    build:
+      context: ../services/kb-qa
+    command: ["celery", "-A", "app.workers.celery_app", "worker", "--concurrency=2", "-l", "info"]
+    env_file:
+      - ../services/kb-qa/.env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      DATABASE_URL: sqlite:////app/kb.db
+    depends_on:
+      redis:
+        condition: service_healthy
+      kb-qa-api:
+        condition: service_started
+    volumes:
+      - ../services/kb-qa/kb.db:/app/kb.db
+      - ../services/kb-qa/chroma_db:/app/chroma_db
+      - ../services/kb-qa/data:/app/data
+
+volumes:
+  redis_data:

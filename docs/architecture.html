@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>kb-qa-monorepo 架构示意</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 32px; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; color: #172033; background: #f5f7fb; }
+    main { max-width: 1180px; margin: 0 auto; }
+    h1 { margin: 0 0 8px; font-size: 28px; }
+    .sub { margin: 0 0 24px; color: #5b6578; line-height: 1.6; }
+    .legend { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 18px; font-size: 14px; color: #4b5567; }
+    .legend span { display: inline-flex; align-items: center; gap: 6px; }
+    .dot { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+    .svg-wrap { background: white; border: 1px solid #dfe5ef; border-radius: 16px; padding: 12px; overflow-x: auto; }
+    svg { width: 100%; min-width: 900px; height: auto; display: block; }
+    .notes { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; margin-top: 18px; }
+    .note { background: white; border: 1px solid #dfe5ef; border-radius: 12px; padding: 16px; line-height: 1.6; font-size: 14px; }
+    .note b { display: block; margin-bottom: 6px; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>kb-qa-monorepo 架构示意</h1>
+  <p class="sub">代码单仓库，运行时保持服务边界。业务 Agent 只依赖公共 Python 包；知识库能力只通过 HTTP 暴露。</p>
+  <div class="legend">
+    <span><i class="dot" style="background:#2563eb"></i>业务层</span>
+    <span><i class="dot" style="background:#7c3aed"></i>公共运行时</span>
+    <span><i class="dot" style="background:#059669"></i>RAG 服务</span>
+    <span><i class="dot" style="background:#64748b"></i>数据与外部 API</span>
+  </div>
+  <div class="svg-wrap">
+    <svg viewBox="0 0 1120 520" role="img" aria-label="kb-qa-monorepo 架构示意图">
+      <defs>
+        <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto" markerUnits="strokeWidth">
+          <path d="M0,0 L0,6 L9,3 z" fill="#475569"/>
+        </marker>
+        <marker id="arrowBlue" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto" markerUnits="strokeWidth">
+          <path d="M0,0 L0,6 L9,3 z" fill="#2563eb"/>
+        </marker>
+      </defs>
+
+      <rect x="20" y="60" width="250" height="340" rx="18" fill="#eff6ff" stroke="#bfdbfe"/>
+      <text x="45" y="95" font-size="18" font-weight="700" fill="#1d4ed8">业务 Agent 层</text>
+      <rect x="45" y="120" width="200" height="82" rx="12" fill="#2563eb"/>
+      <text x="145" y="153" text-anchor="middle" font-size="17" font-weight="700" fill="white">interview_agent</text>
+      <text x="145" y="178" text-anchor="middle" font-size="13" fill="#dbeafe">agents/interview_agent</text>
+      <rect x="45" y="225" width="200" height="82" rx="12" fill="white" stroke="#93c5fd" stroke-dasharray="6 5"/>
+      <text x="145" y="258" text-anchor="middle" font-size="16" font-weight="700" fill="#1e40af">future_agent</text>
+      <text x="145" y="283" text-anchor="middle" font-size="13" fill="#64748b">agents/&lt;name&gt;</text>
+      <text x="45" y="345" font-size="13" fill="#475569">只写业务上下文与编排</text>
+      <text x="45" y="367" font-size="13" fill="#475569">不接触 Chroma / SQL / tenant_id</text>
+
+      <rect x="315" y="60" width="280" height="340" rx="18" fill="#f5f3ff" stroke="#ddd6fe"/>
+      <text x="340" y="95" font-size="18" font-weight="700" fill="#6d28d9">公共 Agent Runtime</text>
+      <rect x="340" y="120" width="230" height="64" rx="10" fill="#7c3aed"/>
+      <text x="455" y="147" text-anchor="middle" font-size="16" font-weight="700" fill="white">ToolRegistry + 多步循环</text>
+      <text x="455" y="168" text-anchor="middle" font-size="12" fill="#ede9fe">规划 / 工具调度 / trace</text>
+      <rect x="340" y="198" width="230" height="64" rx="10" fill="white" stroke="#c4b5fd"/>
+      <text x="455" y="225" text-anchor="middle" font-size="16" font-weight="700" fill="#6d28d9">LLM Decide + Verifier</text>
+      <text x="455" y="246" text-anchor="middle" font-size="12" fill="#64748b">JSON 决策 / 引用校验 / 重试</text>
+      <rect x="340" y="276" width="230" height="64" rx="10" fill="white" stroke="#c4b5fd"/>
+      <text x="455" y="303" text-anchor="middle" font-size="16" font-weight="700" fill="#6d28d9">KbqaClient</text>
+      <text x="455" y="324" text-anchor="middle" font-size="12" fill="#64748b">唯一知识访问出口</text>
+      <text x="340" y="370" font-size="13" fill="#475569">packages/agent_runtime</text>
+
+      <path d="M270 161 L315 161" stroke="#2563eb" stroke-width="3" fill="none" marker-end="url(#arrowBlue)"/>
+      <path d="M270 266 L315 266" stroke="#2563eb" stroke-width="3" fill="none" marker-end="url(#arrowBlue)"/>
+
+      <rect x="640" y="60" width="280" height="340" rx="18" fill="#ecfdf5" stroke="#a7f3d0"/>
+      <text x="665" y="95" font-size="18" font-weight="700" fill="#047857">kb-qa RAG 服务</text>
+      <rect x="665" y="120" width="230" height="64" rx="10" fill="#059669"/>
+      <text x="780" y="147" text-anchor="middle" font-size="16" font-weight="700" fill="white">POST /api/v1/retrieve</text>
+      <text x="780" y="168" text-anchor="middle" font-size="12" fill="#d1fae5">原始片段 / 引用编号输入</text>
+      <rect x="665" y="198" width="230" height="64" rx="10" fill="white" stroke="#6ee7b7"/>
+      <text x="780" y="225" text-anchor="middle" font-size="16" font-weight="700" fill="#047857">POST /api/v1/rag/answer</text>
+      <text x="780" y="246" text-anchor="middle" font-size="12" fill="#64748b">单次 RAG 回答</text>
+      <rect x="665" y="276" width="230" height="64" rx="10" fill="white" stroke="#6ee7b7"/>
+      <text x="780" y="303" text-anchor="middle" font-size="16" font-weight="700" fill="#047857">JWT → Tenant</text>
+      <text x="780" y="324" text-anchor="middle" font-size="12" fill="#64748b">租户只从令牌推导</text>
+      <text x="665" y="370" font-size="13" fill="#475569">services/kb-qa</text>
+
+      <path d="M595 200 L640 200" stroke="#475569" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+      <text x="617" y="185" text-anchor="middle" font-size="12" fill="#475569">HTTP</text>
+
+      <rect x="965" y="60" width="135" height="340" rx="18" fill="#f8fafc" stroke="#cbd5e1"/>
+      <text x="1032" y="95" text-anchor="middle" font-size="16" font-weight="700" fill="#334155">数据 / API</text>
+      <rect x="980" y="120" width="105" height="54" rx="10" fill="white" stroke="#94a3b8"/>
+      <text x="1032" y="152" text-anchor="middle" font-size="14" font-weight="700" fill="#334155">Chroma</text>
+      <rect x="980" y="189" width="105" height="54" rx="10" fill="white" stroke="#94a3b8"/>
+      <text x="1032" y="221" text-anchor="middle" font-size="14" font-weight="700" fill="#334155">SQLite</text>
+      <rect x="980" y="258" width="105" height="54" rx="10" fill="white" stroke="#94a3b8"/>
+      <text x="1032" y="290" text-anchor="middle" font-size="14" font-weight="700" fill="#334155">Embedding</text>
+      <rect x="980" y="327" width="105" height="54" rx="10" fill="white" stroke="#94a3b8"/>
+      <text x="1032" y="359" text-anchor="middle" font-size="14" font-weight="700" fill="#334155">LLM API</text>
+
+      <path d="M920 147 L965 147" stroke="#475569" stroke-width="2.5" fill="none" marker-end="url(#arrow)"/>
+      <path d="M920 216 L965 216" stroke="#475569" stroke-width="2.5" fill="none" marker-end="url(#arrow)"/>
+      <path d="M920 285 L965 285" stroke="#475569" stroke-width="2.5" fill="none" marker-end="url(#arrow)"/>
+      <path d="M920 354 L965 354" stroke="#475569" stroke-width="2.5" fill="none" marker-end="url(#arrow)"/>
+
+      <rect x="315" y="430" width="605" height="62" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-dasharray="7 5"/>
+      <text x="340" y="456" font-size="15" font-weight="700" fill="#64748b">旧兼容路径：services/kb-qa/app/agent + /api/chat</text>
+      <text x="340" y="478" font-size="13" fill="#64748b">暂时保留，仅服务旧调用方；新业务 Agent 不依赖该路径。</text>
+    </svg>
+  </div>
+  <div class="notes">
+    <div class="note"><b>依赖方向</b>业务 Agent → agent_runtime → kb-qa HTTP API。agent_runtime 不导入 app.*，也不依赖 Chroma / SQLAlchemy。</div>
+    <div class="note"><b>租户边界</b>Agent 只传 JWT；kb-qa 从 JWT 推导 tenant_id。公开请求体禁止 tenant_id，避免模型或调用方越权。</div>
+    <div class="note"><b>扩展方式</b>新增 Agent 时复制 agents/interview_agent，只修改业务上下文；检索、循环、verifier 全部复用公共包。</div>
+  </div>
+</main>
+</body>
+</html>
