@@ -7,10 +7,18 @@ name = "interview-agent"
 version = "0.1.0"
 description = "First business Agent built on agent-runtime and kb-qa HTTP API"
 requires-python = ">=3.12"
-dependencies = ["agent-runtime>=0.1.0"]
+dependencies = [
+  "agent-runtime>=0.1.0",
+  "fastapi>=0.110",
+  "uvicorn>=0.27",
+]
 
 [project.scripts]
 interview-agent = "interview_agent.cli:main"
+interview-agent-server = "interview_agent.server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+interview_agent = ["data/*.json", "static/*.html"]

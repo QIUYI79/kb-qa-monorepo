@@ -1,0 +1,122 @@
+[
+  {
+    "id": "agent-runtime-001",
+    "role": "ai_agent",
+    "role_label": "AI 应用开发 / Agent",
+    "topic": "Agent Runtime",
+    "difficulty": "medium",
+    "question": "请介绍你项目里 Agent Runtime 的 decide-act 循环，以及工具调用失败时怎么处理。",
+    "key_points": ["decide", "tool", "finish", "超时", "错误", "max_steps", "trace"],
+    "reference_answer": "循环由 decide 决定下一步是调用 tool 还是 finish；工具调用设置超时并把异常转为 ERROR observation 回填给模型自愈；记录 trace 和 max_steps，步数耗尽则拒答。"
+  },
+  {
+    "id": "agent-rag-002",
+    "role": "ai_agent",
+    "role_label": "AI 应用开发 / Agent",
+    "topic": "RAG 与引用校验",
+    "difficulty": "medium",
+    "question": "你的 Agent 如何保证答案有依据、不编造引用？",
+    "key_points": ["retrieve", "引用", "verifier", "accept", "retry", "refuse", "bad_citations"],
+    "reference_answer": "先通过 retrieve 获取带编号的片段，要求模型用 [n] 引用；verifier 对空答案、越界引用、无引用分别给出 refuse/retry/accept，并限制重试次数。"
+  },
+  {
+    "id": "agent-mcp-003",
+    "role": "ai_agent",
+    "role_label": "AI 应用开发 / Agent",
+    "topic": "MCP 与工具边界",
+    "difficulty": "hard",
+    "question": "MCP 在你的项目里解决什么问题？工具调用边界如何保证租户隔离？",
+    "key_points": ["MCP", "工具", "JWT", "tenant", "租户", "边界"],
+    "reference_answer": "MCP 把检索能力封装成标准工具供 Agent 调用；租户身份由 JWT 在服务端推导，不暴露给模型或请求体，工具 schema 不包含 tenant_id。"
+  },
+  {
+    "id": "agent-multi-004",
+    "role": "ai_agent",
+    "role_label": "AI 应用开发 / Agent",
+    "topic": "多轮会话",
+    "difficulty": "medium",
+    "question": "多轮对话里上下文怎么传给 Agent？前端传历史和后端存会话有什么区别？",
+    "key_points": ["history", "messages", "上下文", "无状态", "session", "会话"],
+    "reference_answer": "Agent Runtime 本身保持无状态，messages/history 作为输入注入；前端传历史实现简单但刷新即丢失，后端按 session_id 持久化才能跨页面和跨设备恢复会话。"
+  },
+  {
+    "id": "backend-001",
+    "role": "backend",
+    "role_label": "Python 后端",
+    "topic": "FastAPI 鉴权",
+    "difficulty": "medium",
+    "question": "FastAPI 里怎么从 JWT 推导租户并避免请求体越权传 tenant_id？",
+    "key_points": ["FastAPI", "JWT", "租户", "tenant_id", "依赖注入", "422"],
+    "reference_answer": "通过依赖注入解析 Bearer JWT 得到当前用户和租户；公开请求模型设置 extra=forbid，tenant_id 不属于请求字段，越权传入返回 422。"
+  },
+  {
+    "id": "backend-002",
+    "role": "backend",
+    "role_label": "Python 后端",
+    "topic": "异步任务",
+    "difficulty": "medium",
+    "question": "Redis 和 Celery 在文档入库链路里各自做什么？",
+    "key_points": ["Redis", "Celery", "异步", "任务", "worker", "队列"],
+    "reference_answer": "Celery 负责把文档解析、切分、向量化等耗时任务异步执行，Redis 作为 broker/结果存储，worker 消费任务。"
+  },
+  {
+    "id": "backend-003",
+    "role": "backend",
+    "role_label": "Python 后端",
+    "topic": "多租户存储",
+    "difficulty": "hard",
+    "question": "SQLite + Chroma 的混合存储如何保证一致性和隔离？",
+    "key_points": ["SQLite", "Chroma", "租户", "元数据", "过滤", "一致性"],
+    "reference_answer": "SQLite 保存文档元数据和任务状态，Chroma 保存向量与 chunk 元数据；查询时带 tenant_id 过滤，入库和删除需要考虑两边状态一致和补偿。"
+  },
+  {
+    "id": "testing-001",
+    "role": "testing",
+    "role_label": "软件测试 / AI 测试",
+    "topic": "测试分层",
+    "difficulty": "medium",
+    "question": "你怎么为 RAG/Agent 项目设计测试分层？",
+    "key_points": ["单元测试", "契约测试", "Mock", "集成测试", "端到端", "回归"],
+    "reference_answer": "底层用单元测试覆盖 verifier、工具、客户端；跨服务用契约测试校验 OpenAPI 和鉴权边界；再补真实服务上的端到端冒烟和回归用例。"
+  },
+  {
+    "id": "testing-002",
+    "role": "testing",
+    "role_label": "软件测试 / AI 测试",
+    "topic": "外部依赖 Mock",
+    "difficulty": "medium",
+    "question": "pytest 里怎么测试外部 HTTP 依赖，避免真实调用模型？",
+    "key_points": ["monkeypatch", "MockTransport", "fixture", "fake", "依赖注入"],
+    "reference_answer": "通过依赖注入替换客户端，或用 httpx.MockTransport 拦截请求，pytest fixture 管理生命周期，monkeypatch 替换外部调用，保证测试确定性且不产生费用。"
+  },
+  {
+    "id": "testing-003",
+    "role": "testing",
+    "role_label": "软件测试 / AI 测试",
+    "topic": "契约测试",
+    "difficulty": "medium",
+    "question": "什么是契约测试？在 monorepo 里为什么需要它？",
+    "key_points": ["契约", "OpenAPI", "schema", "服务边界", "跨服务"],
+    "reference_answer": "契约测试验证服务提供方与调用方约定的接口结构、错误码和鉴权行为；monorepo 中服务边界解耦后，用 OpenAPI/schema 断言防止字段漂移。"
+  },
+  {
+    "id": "python-001",
+    "role": "backend",
+    "role_label": "Python 后端",
+    "topic": "asyncio",
+    "difficulty": "easy",
+    "question": "Python asyncio 中同步阻塞调用为什么要放线程池？",
+    "key_points": ["asyncio", "阻塞", "事件循环", "to_thread", "线程池"],
+    "reference_answer": "同步阻塞调用会卡住事件循环，导致其他协程无法调度；用 asyncio.to_thread 放到线程池执行，避免阻塞事件循环并让超时控制生效。"
+  },
+  {
+    "id": "general-001",
+    "role": "general",
+    "role_label": "通用 / 行为面",
+    "topic": "项目复盘",
+    "difficulty": "easy",
+    "question": "请用 STAR 法则介绍你最有挑战的一段项目经历。",
+    "key_points": ["背景", "任务", "行动", "结果", "量化", "复盘"],
+    "reference_answer": "按背景、任务、行动、结果四段组织，突出个人负责部分，用指标量化结果，并补充复盘和后续改进。"
+  }
+]

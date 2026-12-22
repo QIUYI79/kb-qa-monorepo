@@ -4,7 +4,7 @@
 
 - `services/kb-qa`：多租户 RAG HTTP 服务，负责文档、检索、RAG 回答、JWT 租户隔离和引用溯源。
 - `packages/agent_runtime`：公共 Agent Python 包，负责规划、工具调度、循环、Prompt、verifier 和 `KbqaClient`。
-- `agents/interview_agent`：第一个业务 Agent，只写业务上下文，通过 HTTP 调用 kb-qa。
+- `agents/interview_agent`：第一个业务 Agent，负责面试场景上下文（简历/JD/题库/评分）、单文件聊天页和 HTTP 服务，通过 HTTP 调用 kb-qa。
 - `tests/contract`：跨服务契约测试。
 - `deploy/docker-compose.yml`：kb-qa API、Worker、Redis 的一键编排。
 
@@ -75,7 +75,7 @@ Pop-Location
 
 必须从 `services/kb-qa` 目录启动，否则 SQLite 可能连接到错误的工作目录。
 
-### 4. 调用业务 Agent
+### 4. 启动业务 Agent 与聊天页（推荐）
 
 先登录拿 JWT：
 
@@ -85,7 +85,20 @@ $login = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/auth/logi
   -Body '{"username":"alice","password":"123456"}'
 $env:KB_QA_TOKEN = $login.access_token
 $env:KB_QA_BASE_URL = "http://127.0.0.1:8000"
-python -m interview_agent "CORS 和 CSRF 有什么区别？"
+```
+
+启动 Interview Agent 服务（8001）：
+
+```powershell
+.\scripts\start-agent.ps1
+```
+
+浏览器打开 `http://127.0.0.1:8001/`，粘贴 JWT 即可进行多轮知识问答或模拟面试。左侧可填写目标岗位、简历摘要和 JD。
+
+也可以继续使用单轮 CLI：
+
+```powershell
+python -m interview_agent "CORS 和 CSRF 有什么区别？" --mode qa
 ```
 
 ## 对外 API
@@ -134,10 +147,49 @@ python -m interview_agent "CORS 和 CSRF 有什么区别？"
 
 两个接口都要求 `Authorization: Bearer <JWT>`。请求体禁止传 `tenant_id`，租户由 kb-qa 从 JWT 推导。
 
+### `POST /agent/chat`（Interview Agent 服务，8001）
+
+请求：
+
+```json
+{
+  "question": "请开始模拟面试",
+  "jwt_token": "<JWT>",
+  "history": [
+    {"role": "user", "content": "上一轮问题"},
+    {"role": "assistant", "content": "上一轮回答"}
+  ],
+  "top_k": 3,
+  "mode": "mock",
+  "role": "ai_agent",
+  "resume": "简历摘要",
+  "job_description": "岗位 JD"
+}
+```
+
+响应：
+
+```json
+{
+  "answer": "...",
+  "citations": [1],
+  "bad_citations": [],
+  "sources": [{"chunk_id": "1:10:0", "score": 0.25}],
+  "attempts": 1,
+  "refused": false,
+  "route": "agent",
+  "trace": []
+}
+```
+
+- `mode=qa`：知识问答，简单问题走 `/api/v1/rag/answer` fast path，复杂/多轮问题走 Agent 循环，要求引用校验。
+- `mode=mock`：模拟面试，注入面试官指令，可调用 `pick_question` / `score_answer` 工具，不强制检索引用。
+- `history` 当前由前端页面维护并随请求传入；刷新页面会清空，后续可在服务层扩展 `session_id` 持久化会话。
+
 ## 新增业务 Agent
 
 1. 复制 `agents/interview_agent` 为新目录。
-2. 修改 `src/<agent_name>/agent.py` 中的业务上下文。
+2. 修改 `src/<agent_name>/agent.py` 中的业务上下文与 `run_rag_agent(...)` 参数（如 `history`、`extra_tools`、`strict_rag`）。
 3. 调用 `agent_runtime.run_rag_agent`。
 4. 禁止在新 Agent 中导入 `app.*`、`chromadb`、`sqlalchemy` 或直接读取向量库。
 

@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Interview Agent 多轮面试助手</title>
+  <style>
+    :root {
+      --bg: #f4f7fb;
+      --panel: #ffffff;
+      --ink: #172033;
+      --muted: #64748b;
+      --line: #dbe3ef;
+      --blue: #2563eb;
+      --blue-soft: #eff6ff;
+      --green: #059669;
+      --amber: #b45309;
+      --shadow: 0 10px 30px rgba(30, 64, 175, .08);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+      color: var(--ink);
+      background: radial-gradient(circle at 8% 0%, #e0edff 0, transparent 35%),
+                  radial-gradient(circle at 100% 10%, #dcfce7 0, transparent 30%), var(--bg);
+    }
+    .page {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 24px 18px 32px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+    h1 { margin: 0; font-size: 24px; letter-spacing: -.02em; }
+    .subtitle { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 10px;
+      border-radius: 999px;
+      background: #ecfdf5;
+      color: #047857;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .pill i { width: 8px; height: 8px; border-radius: 50%; background: #10b981; }
+    .layout {
+      display: grid;
+      grid-template-columns: 320px minmax(0, 1fr);
+      gap: 16px;
+      align-items: start;
+    }
+    @media (max-width: 860px) { .layout { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      box-shadow: var(--shadow);
+    }
+    .config { padding: 16px; display: grid; gap: 12px; }
+    .config h2 { margin: 0; font-size: 15px; }
+    label { display: grid; gap: 5px; font-size: 12px; color: var(--muted); }
+    input, select, textarea {
+      width: 100%;
+      border: 1px solid var(--line);
+      border-radius: 9px;
+      padding: 9px 10px;
+      color: var(--ink);
+      background: #fff;
+      font: inherit;
+      font-size: 13px;
+      outline: none;
+    }
+    input:focus, select:focus, textarea:focus { border-color: #93c5fd; box-shadow: 0 0 0 3px #dbeafe; }
+    textarea { resize: vertical; }
+    details {
+      border: 1px dashed var(--line);
+      border-radius: 10px;
+      padding: 10px 12px;
+      background: #fbfdff;
+    }
+    details summary { cursor: pointer; font-size: 13px; font-weight: 700; color: #334155; }
+    .details-body { display: grid; gap: 10px; margin-top: 10px; }
+    .hint { font-size: 11px; color: var(--muted); line-height: 1.5; }
+    .chat-card { overflow: hidden; display: flex; flex-direction: column; min-height: 680px; }
+    .chat-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--line);
+      background: #fff;
+    }
+    .chat-top strong { font-size: 14px; }
+    .btn-ghost {
+      border: 1px solid var(--line);
+      background: #fff;
+      color: #475569;
+      border-radius: 8px;
+      padding: 6px 10px;
+      cursor: pointer;
+      font-size: 12px;
+    }
+    .btn-ghost:hover { background: #f8fafc; }
+    .messages {
+      flex: 1;
+      overflow-y: auto;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-height: 480px;
+      max-height: 580px;
+      background: linear-gradient(180deg, #fff, #fbfdff);
+    }
+    .msg { display: flex; gap: 8px; max-width: 86%; }
+    .msg.user { align-self: flex-end; flex-direction: row-reverse; }
+    .avatar {
+      flex: 0 0 28px;
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      display: grid;
+      place-items: center;
+      font-size: 12px;
+      font-weight: 800;
+      background: var(--blue-soft);
+      color: var(--blue);
+    }
+    .msg.user .avatar { background: #dbeafe; }
+    .bubble {
+      border: 1px solid var(--line);
+      background: #fff;
+      border-radius: 12px;
+      padding: 10px 12px;
+      font-size: 13px;
+      line-height: 1.7;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .msg.user .bubble { background: var(--blue); border-color: var(--blue); color: #fff; }
+    .meta {
+      margin-top: 8px;
+      padding-top: 8px;
+      border-top: 1px dashed var(--line);
+      color: var(--muted);
+      font-size: 11px;
+      line-height: 1.6;
+    }
+    .meta details { border: 0; padding: 4px 0 0; background: transparent; }
+    .meta pre {
+      margin: 6px 0 0;
+      padding: 8px;
+      max-height: 180px;
+      overflow: auto;
+      border-radius: 8px;
+      background: #f1f5f9;
+      font-size: 11px;
+      white-space: pre-wrap;
+    }
+    .typing { color: var(--muted); font-size: 12px; }
+    .composer {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 10px;
+      padding: 12px 16px 16px;
+      border-top: 1px solid var(--line);
+      background: #fff;
+    }
+    .composer textarea { min-height: 62px; resize: none; }
+    .send {
+      width: 96px;
+      border: 0;
+      border-radius: 10px;
+      background: var(--blue);
+      color: #fff;
+      font-weight: 800;
+      cursor: pointer;
+    }
+    .send:disabled { background: #93c5fd; cursor: wait; }
+    .error { color: #b91c1c; background: #fef2f2; border-color: #fecaca; }
+    .footnote { margin-top: 12px; color: var(--muted); font-size: 11px; line-height: 1.6; }
+  </style>
+</head>
+<body>
+<div class="page">
+  <header>
+    <div>
+      <h1>Interview Agent 多轮面试助手</h1>
+      <p class="subtitle">业务 Agent 只负责面试上下文；检索、循环、引用校验由公共 agent_runtime 完成。</p>
+    </div>
+    <span class="pill"><i></i> Agent 服务 8001</span>
+  </header>
+
+  <div class="layout">
+    <aside class="card config">
+      <h2>会话配置</h2>
+      <label>
+        kb-qa 登录 JWT
+        <input id="jwtToken" type="password" placeholder="粘贴 /api/auth/login 返回的 access_token" autocomplete="off">
+      </label>
+      <label>
+        对话模式
+        <select id="mode">
+          <option value="qa">知识问答（qa）</option>
+          <option value="mock">模拟面试（mock）</option>
+        </select>
+      </label>
+      <label>
+        目标岗位（可选）
+        <input id="role" type="text" placeholder="例如：AI 应用开发实习 / Python 后端">
+      </label>
+      <details>
+        <summary>面试资料（简历 / JD，可选）</summary>
+        <div class="details-body">
+          <label>
+            简历摘要
+            <textarea id="resume" rows="5" placeholder="粘贴简历关键经历，供模拟面试追问使用"></textarea>
+          </label>
+          <label>
+            岗位 JD
+            <textarea id="jobDescription" rows="5" placeholder="粘贴目标岗位 JD，用于针对岗位要求提问和评分"></textarea>
+          </label>
+        </div>
+      </details>
+      <div class="hint">提示：当前对话历史由本页面维护并随每次请求传入 Agent；刷新页面后会清空，属于前端会话记忆。</div>
+    </aside>
+
+    <section class="card chat-card">
+      <div class="chat-top">
+        <strong>面试对话</strong>
+        <button id="clearBtn" class="btn-ghost" type="button">清空对话</button>
+      </div>
+      <div id="messages" class="messages"></div>
+      <div class="composer">
+        <textarea id="question" rows="2" placeholder="输入问题，Enter 发送，Shift+Enter 换行"></textarea>
+        <button id="sendBtn" class="send" type="button">发送</button>
+      </div>
+    </section>
+  </div>
+  <div class="footnote">需要先在另一个终端启动 kb-qa（8000），再启动 Agent 服务（8001）。接口：POST /agent/chat。</div>
+</div>
+
+<script>
+(() => {
+  const messagesEl = document.getElementById("messages");
+  const questionEl = document.getElementById("question");
+  const sendBtn = document.getElementById("sendBtn");
+  const clearBtn = document.getElementById("clearBtn");
+  const tokenEl = document.getElementById("jwtToken");
+  const modeEl = document.getElementById("mode");
+  const roleEl = document.getElementById("role");
+  const resumeEl = document.getElementById("resume");
+  const jdEl = document.getElementById("jobDescription");
+
+  const apiUrl = location.protocol === "file:"
+    ? "http://127.0.0.1:8001/agent/chat"
+    : "/agent/chat";
+  let history = [];
+  let loading = false;
+
+  function addMessage(role, text, data = null, extraClass = "") {
+    const row = document.createElement("div");
+    row.className = "msg " + role;
+
+    const avatar = document.createElement("div");
+    avatar.className = "avatar";
+    avatar.textContent = role === "user" ? "我" : "A";
+
+    const bubble = document.createElement("div");
+    bubble.className = "bubble " + extraClass;
+    bubble.textContent = text;
+
+    if (data && role === "assistant") {
+      const meta = document.createElement("div");
+      meta.className = "meta";
+      const cites = (data.citations || []).length
+        ? data.citations.map(n => "[" + n + "]").join(" ")
+        : "无引用";
+      const route = data.route === "fast" ? "fast path" : "agent loop";
+      meta.textContent = "引用：" + cites + " · 来源 " + (data.sources || []).length + " 条 · 路由：" + route +
+        " · 尝试 " + data.attempts + " 次" + (data.refused ? " · 已拒答" : "");
+
+      if ((data.sources || []).length) {
+        const sourceDetails = document.createElement("details");
+        const summary = document.createElement("summary");
+        summary.textContent = "查看来源";
+        const pre = document.createElement("pre");
+        pre.textContent = JSON.stringify(data.sources, null, 2);
+        sourceDetails.append(summary, pre);
+        meta.appendChild(sourceDetails);
+      }
+      if ((data.trace || []).length) {
+        const traceDetails = document.createElement("details");
+        const summary = document.createElement("summary");
+        summary.textContent = "查看执行轨迹";
+        const pre = document.createElement("pre");
+        pre.textContent = JSON.stringify(data.trace, null, 2);
+        traceDetails.append(summary, pre);
+        meta.appendChild(traceDetails);
+      }
+      bubble.appendChild(meta);
+    }
+
+    row.append(avatar, bubble);
+    messagesEl.appendChild(row);
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
+
+  function resetChat() {
+    history = [];
+    messagesEl.innerHTML = "";
+    addMessage("assistant", "你好，我是 Interview Agent。填入 JWT 后可以开始知识问答；切换到「模拟面试」并填写岗位、简历或 JD 后，我可以按岗位进行追问和评分。");
+    questionEl.focus();
+  }
+
+  async function send() {
+    if (loading) return;
+    const question = questionEl.value.trim();
+    const token = tokenEl.value.trim();
+    if (!question) {
+      questionEl.focus();
+      return;
+    }
+    if (!token) {
+      addMessage("assistant", "请先在左侧填写 kb-qa 登录 JWT。", null, "error");
+      tokenEl.focus();
+      return;
+    }
+
+    const previousHistory = history.slice();
+    addMessage("user", question);
+    questionEl.value = "";
+    loading = true;
+    sendBtn.disabled = true;
+    const loadingRow = document.createElement("div");
+    loadingRow.className = "typing";
+    loadingRow.textContent = "Agent 正在思考并检索知识库…";
+    messagesEl.appendChild(loadingRow);
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+
+    try {
+      const resp = await fetch(apiUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          question,
+          jwt_token: token,
+          history: previousHistory,
+          top_k: 3,
+          mode: modeEl.value,
+          role: roleEl.value.trim(),
+          resume: resumeEl.value.trim(),
+          job_description: jdEl.value.trim()
+        })
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data.detail ? JSON.stringify(data.detail) : ("HTTP " + resp.status));
+      }
+      history = previousHistory.concat([
+        { role: "user", content: question },
+        { role: "assistant", content: data.answer || "" }
+      ]);
+      addMessage("assistant", data.answer || "（空回答）", data);
+    } catch (err) {
+      addMessage("assistant", "请求失败：" + err.message + "\n请确认 kb-qa(8000) 与 Agent 服务(8001) 都已启动，JWT 未过期。", null, "error");
+    } finally {
+      loadingRow.remove();
+      loading = false;
+      sendBtn.disabled = false;
+      questionEl.focus();
+    }
+  }
+
+  sendBtn.addEventListener("click", send);
+  clearBtn.addEventListener("click", resetChat);
+  questionEl.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      send();
+    }
+  });
+
+  resetChat();
+})();
+</script>
+</body>
+</html>
