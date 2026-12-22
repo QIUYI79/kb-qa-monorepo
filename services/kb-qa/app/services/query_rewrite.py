@@ -1,0 +1,53 @@
+"""query_rewrite: 口语化提问 -> 正式检索查询。失败时回退原问题，绝不阻断检索。
+
+条件触发（QUERY_REWRITE=1 开启改写，默认只对口语化问题触发）：
+正式问题跳过改写，省一次 LLM 调用，把延迟压回基线附近。
+QUERY_REWRITE_ALL=1 时所有问题都改写（做对比实验用）。
+"""
+import os
+import re
+
+_SYSTEM = (
+    "你是检索查询改写器。把用户口语化、省略、带错别字的问题，改写成一句正式、"
+    "信息完整的检索查询，保留原意，补全省略的主语和关键术语。"
+    "只输出改写后的查询本身，不要解释，不要加引号。"
+)
+
+_COLLOQUIAL = re.compile(
+    r"(咋|咋整|咋办|咋回事|啥|为啥|咋样|呢$|啊$|吧$|嘛|老是|记不住|蹦出来|转圈圈|瞎编|套话)"
+)
+_TECH = re.compile(
+    r"(RAG|Agent|MCP|JWT|SSE|Embedding|Function Calling|ReAct|LangGraph|Chroma|"
+    r"FastAPI|Redis|Celery|chunk|overlap|token|prompt|hit@|BM25|rerank|向量|检索|"
+    r"分块|租户|引用|评测|幻觉|注入|记忆|上下文|流式|延迟|幂等|超时)",
+    re.IGNORECASE,
+)
+
+def enabled() -> bool:
+    return os.environ.get("QUERY_REWRITE", "0") == "1"
+
+def should_rewrite(question: str) -> bool:
+    if os.environ.get("QUERY_REWRITE_ALL", "0") == "1":
+        return True
+    q = question.strip()
+    if _COLLOQUIAL.search(q):
+        return True
+    if len(q) <= 12 and not _TECH.search(q):
+        return True
+    return False
+
+def rewrite(question: str, llm=None) -> str:
+    if not enabled() or not should_rewrite(question):
+        return question
+    try:
+        if llm is None:
+            from app.services.generator import ChatClient
+            llm = ChatClient(timeout=15.0)
+        out = llm.chat(
+            [{"role": "system", "content": _SYSTEM},
+             {"role": "user", "content": question}],
+            temperature=0,
+        ).strip().strip('"').strip()
+        return out or question
+    except Exception:
+        return question
