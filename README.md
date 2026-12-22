@@ -1,6 +1,6 @@
 # kb-qa-monorepo
 
-单仓库、多运行单元的 Agent 平台：
+单仓库、多运行单元的 Agent 平台（分支 A 视角）：
 
 - `services/kb-qa`：多租户 RAG HTTP 服务，负责文档、检索、RAG 回答、JWT 租户隔离和引用溯源。
 - `packages/agent_runtime`：公共 Agent Python 包，负责规划、工具调度、循环、Prompt、verifier 和 `KbqaClient`。
