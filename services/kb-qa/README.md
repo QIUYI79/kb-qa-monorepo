@@ -1,10 +1,15 @@
 # kb-qa
 
+> 定位：新架构见仓库根 [README](../../README.md)；本文件只描述 `services/kb-qa` 及旧 `/api/chat` 兼容路径（`app/agent` + MCP）。
+> 新业务 Agent `agents/interview_agent` 走 HTTP 调 `/api/v1/retrieve`、`/api/v1/rag/answer`，**不走 MCP**。
+
 企业知识库智能问答系统：文档上传 → 解析 → 分块 → 向量化 → 检索 → 生成，带引用溯源与多租户隔离。
 
 技术栈：Python · FastAPI · Pydantic · Chroma · JWT · pytest · MCP
 
 ## 当前能力
+
+（以下 `mode=fast/agent/auto` 与 MCP 均指 `services/kb-qa` 自带的旧 `/api/chat` 兼容路径）
 
 - `mode=fast`：单次 RAG 检索与生成。
 - `mode=agent`：真实 LLM 决策循环，支持 `retrieve / calc / refuse` 工具、错误回填、最大步数拒答。
