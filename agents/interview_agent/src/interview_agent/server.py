@@ -1,11 +1,13 @@
 """FastAPI HTTP service and static chat UI for interview_agent."""
+import asyncio
+import json
 from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .agent import answer
 
@@ -28,6 +30,17 @@ class AgentChatIn(BaseModel):
     role: str = Field(default="", max_length=120)
     resume: str = Field(default="", max_length=12000)
     job_description: str = Field(default="", max_length=12000)
+
+    @field_validator("question")
+    @classmethod
+    def question_must_have_content(cls, v: str) -> str:
+        """strip 后不能为空，也不能全是标点（例如 "？？？"）。"""
+        v = v.strip()
+        if not v:
+            raise ValueError("question 不能为空")
+        if not any(ch.isalnum() for ch in v):
+            raise ValueError("question 不能全是标点符号")
+        return v
 
 
 class SourceOut(BaseModel):
@@ -66,6 +79,20 @@ def create_app() -> FastAPI:
     @app.get("/chat", include_in_schema=False)
     def chat_page():
         return FileResponse(STATIC_DIR / "chat.html")
+
+    @app.get("/chat/stream-demo", tags=["agent"])
+    async def chat_stream_demo():
+        """SSE 协议格式演示：不接模型，只把 5 段事件逐段推出去。"""
+
+        async def event_stream():
+            for n in range(1, 6):
+                payload = json.dumps(
+                    {"n": n, "text": f"第 {n} 段"}, ensure_ascii=False
+                )
+                yield f"data: {payload}\n\n"
+                await asyncio.sleep(0.5)
+
+        return StreamingResponse(event_stream(), media_type="text/event-stream")
 
     @app.post("/agent/chat", response_model=AgentChatOut, tags=["agent"])
     async def agent_chat(req: AgentChatIn):
