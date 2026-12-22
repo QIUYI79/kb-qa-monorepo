@@ -67,7 +67,8 @@ def _detect_refuse(answer: str) -> bool:
 
 
 def verify(answer: str, citations: list[int], bad_citations: list[int],
-           n_chunks: int, hits: int, *, strict_rag: bool = True) -> Verdict:
+           n_chunks: int, hits: int, *, strict_rag: bool = True,
+           require_citations: bool = True) -> Verdict:
     meta = {
         "hits": hits,
         "n_chunks": n_chunks,
@@ -84,6 +85,8 @@ def verify(answer: str, citations: list[int], bad_citations: list[int],
     if not citations:
         if _detect_refuse(answer):
             return Verdict("refuse", "模型判定资料不足", meta)
+        if not require_citations:
+            return Verdict("accept", "非 RAG 模式允许无引用", meta)
         return Verdict("retry", "答案未标注引用", meta)
     invalid = set(citations) - set(range(1, n_chunks + 1))
     if invalid:

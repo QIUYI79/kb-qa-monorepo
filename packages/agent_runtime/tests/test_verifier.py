@@ -14,3 +14,14 @@ def test_retries_missing_citation():
 def test_refuses_empty_retrieval():
     verdict = verify("answer [1]", [1], [], n_chunks=0, hits=0)
     assert verdict.action == "refuse"
+
+
+def test_non_rag_mode_allows_answer_without_citations():
+    verdict = verify(
+        "请先介绍一下你的 Agent 项目。",
+        [], [],
+        n_chunks=0, hits=0,
+        strict_rag=False,
+        require_citations=False,
+    )
+    assert verdict.action == "accept"

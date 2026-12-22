@@ -67,3 +67,38 @@ def test_duplicate_tool_registration_fails():
     registry.register(_tool())
     with pytest.raises(ValueError, match="重复注册"):
         registry.register(_tool())
+
+
+def test_runtime_passes_context_and_history_to_decide():
+    captured = {}
+
+    async def decide(**kwargs):
+        captured.update(kwargs)
+        assert kwargs["context"] == {"agent": "interview_agent"}
+        assert kwargs["history"] == [{"role": "user", "content": "上一轮"}]
+        return {"action": "finish", "answer": "done"}
+
+    state = asyncio.run(
+        AgentRuntime(decide, ToolRegistry()).run(
+            AgentState(
+                goal="当前问题",
+                context={"agent": "interview_agent"},
+                history=[{"role": "user", "content": "上一轮"}],
+            )
+        )
+    )
+    assert state.answer == "done"
+    assert captured["goal"] == "当前问题"
+
+
+def test_runtime_decide_exception_refuses_instead_of_crashing():
+    async def decide(**kwargs):
+        raise RuntimeError("llm unavailable")
+
+    state = asyncio.run(
+        AgentRuntime(decide, ToolRegistry()).run(AgentState(goal="g"))
+    )
+    assert state.refused
+    assert not state.finished
+    assert "可靠依据" in state.answer
+    assert state.trace[-1]["type"] == "error"

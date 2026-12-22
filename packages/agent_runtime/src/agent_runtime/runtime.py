@@ -57,6 +57,7 @@ class ToolRegistry:
 class AgentState:
     goal: str
     context: dict[str, Any] = field(default_factory=dict)
+    history: list[dict[str, str]] = field(default_factory=list)
     trace: list[dict] = field(default_factory=list)
     step: int = 0
     max_steps: int = 6
@@ -74,11 +75,24 @@ class AgentRuntime:
     async def run(self, state: AgentState) -> AgentState:
         while not state.finished and state.step < state.max_steps:
             state.step += 1
-            decision = await self._decide(
-                goal=state.goal,
-                tools=self.registry.schema_text(),
-                trace=state.trace,
-            )
+            try:
+                decision = await self._decide(
+                    goal=state.goal,
+                    tools=self.registry.schema_text(),
+                    trace=state.trace,
+                    context=state.context,
+                    history=state.history,
+                )
+            except Exception as exc:
+                log.exception("decide 执行失败")
+                state.answer = "抱歉，本次决策失败，未能得到可靠依据。"
+                state.refused = True
+                state.trace.append({
+                    "type": "error",
+                    "step": state.step,
+                    "obs": f"ERROR: decide 失败: {exc}",
+                })
+                break
             if not isinstance(decision, dict):
                 decision = {}
 
