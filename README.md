@@ -6,7 +6,7 @@
 - `packages/agent_runtime`：公共 Agent Python 包，负责规划、工具调度、循环、Prompt、verifier 和 `KbqaClient`。
 - `agents/interview_agent`：第一个业务 Agent，负责面试场景上下文（简历/JD/题库/评分）、单文件聊天页和 HTTP 服务，通过 HTTP 调用 kb-qa。
 - `tests/contract`：跨服务契约测试。
-- `deploy/docker-compose.yml`：kb-qa API、Worker、Redis 的一键编排。
+- `deploy/docker-compose.yml`：Redis、kb-qa API、kb-qa Worker、interview_agent 的一键编排。
 
 ```mermaid
 flowchart LR
@@ -75,7 +75,42 @@ Pop-Location
 
 必须从 `services/kb-qa` 目录启动，否则 SQLite 可能连接到错误的工作目录。
 
-### 4. 启动业务 Agent 与聊天页（推荐）
+### 4. 放文档并入库（干净 clone 后必做）
+
+`services/kb-qa/data/files/`、`chroma_db/`、`kb.db` 都在 `.gitignore` 里，干净 clone 下来知识库是空的：`scripts.seed` 只建租户和用户（alice / bob），不灌文档，此时 `/api/v1/retrieve` 返回 `{"hits": []}`。
+
+入库分两段：API 上传（落盘 + 写 `documents` / `tasks` 表）→ Celery worker 解析分块、算向量、写 Chroma。需要有一个 Redis 在跑（`.env` 的 `REDIS_URL`，默认 `redis://localhost:6379/0`）。
+
+另开一个终端起 worker（Windows 上必须 `-P solo`，没有 fork；Linux / 容器里用默认并发池）：
+
+```powershell
+Push-Location services\kb-qa
+python -m celery -A app.workers.celery_app worker -P solo -l info
+```
+
+回到 kb-qa 的终端：登录拿 JWT，上传一篇文档（`.md` / `.markdown` / `.txt`，≤ 5MB），再拿返回的 `task_id` 查到 `SUCCESS`：
+
+```powershell
+$token = (Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/auth/login `
+  -ContentType "application/json" -Body '{"username":"alice","password":"123456"}').access_token
+
+# PowerShell 里的 curl 是 Invoke-WebRequest 的别名，必须写 curl.exe
+curl.exe -s -X POST http://127.0.0.1:8000/api/documents `
+  -H "Authorization: Bearer $token" -F "file=@D:\docs\demo.md"
+# => {"doc_id":1,"task_id":1,"status":"accepted"}
+
+Invoke-RestMethod -Uri http://127.0.0.1:8000/api/tasks/1 -Headers @{ Authorization = "Bearer $token" }
+# status: PENDING → STARTED → SUCCESS。之后 /api/documents 能看到该文档的 chunk_count > 0
+
+$body = @{ question = "CORS"; top_k = 3 } | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/v1/retrieve `
+  -Headers @{ Authorization = "Bearer $token" } `
+  -ContentType "application/json; charset=utf-8" -Body $body
+```
+
+同一租户内按文件 md5 去重，重复上传会得到 409。
+
+### 5. 启动业务 Agent 与聊天页（推荐）
 
 先登录拿 JWT：
 
@@ -217,8 +252,23 @@ python -m pytest tests/contract
 ## Docker Compose
 
 ```powershell
-docker compose -f deploy/docker-compose.yml up --build
+docker compose -f deploy/docker-compose.yml up --build -d
 ```
+
+- 起 4 个容器：`redis`（宿主机 6380 → 容器 6379，避让本机 6379）、`kb-qa-api`（8000）、`kb-qa-worker`、`interview-agent`（8001）。
+- 数据靠 bind mount 复用宿主机的 `services/kb-qa/{kb.db,chroma_db,data}`：先在宿主机跑过第 2–4 步（key 填好、文档已入库），`up` 后容器里才有向量可查；空库 `/api/v1/retrieve` 同样是 `hits: []`。
+- `interview-agent` 的 build context 是仓库根（它依赖 `packages/agent_runtime`），env 取根 `.env`；compose 把 `KB_QA_BASE_URL` 覆盖成 `http://kb-qa-api:8000`（容器里的 127.0.0.1 是它自己）。
+- 停止：`docker compose -f deploy/docker-compose.yml down`（`redis_data` 命名卷保留）。
+
+## 常见卡点（干净环境实测踩到的）
+
+- 两个 `.env` 都要建（仓库根 + `services/kb-qa`）；key 没填，入库时 embedding 调不通，任务会到 `FAILURE`。
+- kb-qa 必须从 `services/kb-qa` 目录启动（`DATABASE_URL=sqlite:///./kb.db` 是相对路径，换个目录启动会连到另一个新建的空库）。
+- 干净 clone 没文档：不跑第 4 步，`/api/v1/retrieve` 永远 `hits: []`。
+- Redis 没起 → 上传接口 503「任务队列不可用」；Windows 上 celery worker 必须 `-P solo`。
+- 8000 / 8001 被占：`Get-NetTCPConnection -LocalPort 8000 -State Listen` 查占用进程。
+- API 和 worker 是两个进程共用一份 `chroma_db`：worker 写入后，API 进程第一次 query 可能抛 chromadb `InternalError`（内存里的 HNSW 段还是旧的）。`app/core/vector_store.py` 已自动重置 client 并重试一次，日志会打一条 warning。
+- 在仓库根跑 `.\scripts\test.ps1 -Python .\.venv\Scripts\python.exe`：`-Python` 传相对路径时脚本会按仓库根解析成绝对路径（否则进 `services/kb-qa` 后会 CommandNotFoundException）。
 
 ## 迁移说明
 

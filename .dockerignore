@@ -1,0 +1,26 @@
+# 仓库根 .dockerignore —— 只有 agents/interview_agent/Dockerfile 用根目录做 build context
+# （services/kb-qa 的 build context 是 services/kb-qa，用它自己的 .dockerignore）
+
+.git/
+.venv/
+.idea/
+.vscode/
+.pytest_cache/
+__pycache__/
+**/__pycache__/
+*.pyc
+*.egg-info/
+**/*.egg-info/
+
+# 运行时数据 / 本地环境 / 密钥，不能打进镜像
+.env
+.env.*
+services/kb-qa/.env
+services/kb-qa/kb.db
+services/kb-qa/chroma_db/
+services/kb-qa/data/
+services/kb-qa/logs/
+services/kb-qa/.venv/
+
+docs/
+*.md

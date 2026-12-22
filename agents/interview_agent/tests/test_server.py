@@ -1,3 +1,4 @@
+import pytest
 from fastapi.testclient import TestClient
 
 from agent_runtime import AgentResult
@@ -67,4 +68,22 @@ def test_agent_chat_forwards_history_and_profile(monkeypatch):
 def test_agent_chat_requires_token():
     client = TestClient(server.app)
     response = client.post("/agent/chat", json={"question": "你好"})
+    assert response.status_code == 422
+
+
+def test_chat_stream_demo_returns_five_sse_events():
+    client = TestClient(server.app)
+    response = client.get("/chat/stream-demo")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert response.text.count("data:") == 5
+
+
+@pytest.mark.parametrize("bad_question", ["   ", "？？？"])
+def test_agent_chat_rejects_blank_or_punctuation_only_question(bad_question):
+    client = TestClient(server.app)
+    response = client.post(
+        "/agent/chat",
+        json={"question": bad_question, "jwt_token": "jwt-token"},
+    )
     assert response.status_code == 422

@@ -2,10 +2,14 @@
 """vector_store: Chroma 唯一封装层（补丁① 落点）。
 铁律：tenant_id 必填、无默认值 —— 结构上不允许漏传。
 """
+import logging
 from functools import lru_cache
 from pathlib import Path
 
 import chromadb
+from chromadb.api.shared_system_client import SharedSystemClient
+
+log = logging.getLogger(__name__)
 
 _DB_DIR = Path(__file__).resolve().parents[2] / "chroma_db"
 
@@ -24,12 +28,33 @@ def _persistent_client():
     return chromadb.PersistentClient(path=str(_DB_DIR))
 
 
+def _reset_persistent_client() -> None:
+    """丢掉进程内的持久化 client，下一次 _persistent_client() 重新从磁盘开。
+
+    为什么要这个：API 进程和 Celery worker 是两个进程、各开一个 PersistentClient。
+    worker 写入新向量后，API 进程内存里的 HNSW 段状态是旧的，下一次 query 会抛
+    `InternalError: Error finding id`（或 `Error creating hnsw segment reader:
+    Nothing found on disk`，取决于旧状态停在哪一步）。
+    chromadb 没有「重新读盘」的公开方法，只能清 Python 侧 system 缓存再新建 client。
+    旧 client 清缓存后不能再碰，所以 VectorStore 不能把 client 固化在 __init__（见 _client）。
+    """
+    _persistent_client.cache_clear()
+    SharedSystemClient.clear_system_cache()
+
+
 class VectorStore:
     def __init__(self, client=None, collection_name: str = "kb_chunks"):
-        # 默认持久化；内存版只能由测试显式注入
-        self._client = client if client is not None else _persistent_client()
+        # 默认持久化；内存版只能由测试显式注入。
+        # 持久化 client 不在 __init__ 固化：走 _client property 每次取单例，
+        # 这样 _reset_persistent_client() 之后所有实例自动换到新 client。
+        self._injected_client = client
         self._name = collection_name
 
+    @property
+    def _client(self):
+        if self._injected_client is not None:
+            return self._injected_client
+        return _persistent_client()
 
     def _coll(self):
         return self._client.get_or_create_collection(self._name)
@@ -80,6 +105,20 @@ class VectorStore:
 
         if not tenant_id:
             raise ValueError("tenant_id 不能为空")            # 漏传直接炸
+        try:
+            return self._query_once(tenant_id, query_vector, top_k)
+        except chromadb.errors.InternalError:
+            # 测试注入的 client 是单进程内存版，不会有跨进程索引过期，原样抛
+            if self._injected_client is not None:
+                raise
+            # 另一个进程（worker）刚写过向量，本进程内存里的 HNSW 状态是旧的。
+            # 重置 client 重新从磁盘读一次再试；还不行就把异常抛出去。
+            log.warning("chroma query 失败（疑似跨进程写入后本进程索引过期），重置 client 重试一次")
+            _reset_persistent_client()
+            return self._query_once(tenant_id, query_vector, top_k)
+
+    def _query_once(self, tenant_id: str, query_vector: list[float],
+                    top_k: int) -> list[dict]:
         coll = self._coll()
         total = coll.count()
         if total == 0:
