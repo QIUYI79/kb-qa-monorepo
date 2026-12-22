@@ -2,8 +2,27 @@
 import ast
 import operator
 
+from pydantic import BaseModel, Field
+
 from .kbqa_client import KbqaClient
 from .runtime import Tool
+
+
+class RetrieveArgs(BaseModel):
+    question: str = Field(min_length=1, description="要在知识库检索的问题")
+
+
+class CalcArgs(BaseModel):
+    expression: str = Field(
+        min_length=1,
+        max_length=200,
+        description="数学表达式，只支持数字与 + - * / ( )",
+    )
+
+
+class RefuseArgs(BaseModel):
+    reason: str = Field(default="", description="拒答的理由")
+
 
 _BIN_OPS = {
     ast.Add: operator.add,
@@ -78,6 +97,7 @@ def make_retrieve_tool(
             "required": ["question"],
         },
         fn=_run,
+        args_model=RetrieveArgs,
     )
 
 
@@ -100,6 +120,7 @@ def make_calc_tool() -> Tool:
             "required": ["expression"],
         },
         fn=_run,
+        args_model=CalcArgs,
     )
 
 
@@ -116,4 +137,5 @@ def make_refuse_tool() -> Tool:
             "required": [],
         },
         fn=_run,
+        args_model=RefuseArgs,
     )

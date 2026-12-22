@@ -5,6 +5,8 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
+from pydantic import BaseModel, ValidationError
+
 log = logging.getLogger(__name__)
 
 MAX_OBS_CHARS = 4000
@@ -17,6 +19,20 @@ class Tool:
     description: str
     schema: dict
     fn: Callable[..., Awaitable[Any]]
+    args_model: type[BaseModel] | None = None
+
+
+def _strip_titles(node: Any) -> Any:
+    """去掉 model_json_schema() 自动带的 title 字段。
+
+    取舍：title 只是给人类看的模型名，对模型填参没帮助，递归删掉省 token；
+    type / properties / required / description / 约束字段全部保留。
+    """
+    if isinstance(node, dict):
+        return {k: _strip_titles(v) for k, v in node.items() if k != "title"}
+    if isinstance(node, list):
+        return [_strip_titles(item) for item in node]
+    return node
 
 
 class ToolRegistry:
@@ -32,17 +48,33 @@ class ToolRegistry:
         return list(self._tools)
 
     def schema_text(self) -> str:
-        return "\n".join(
-            f"- {t.name}: {t.description}\n  参数: "
-            f"{json.dumps(t.schema, ensure_ascii=False)}"
-            for t in self._tools.values()
-        )
+        lines = []
+        for t in self._tools.values():
+            # 有 args_model 时 schema 由模型生成，和校验保持单一来源。
+            schema = (
+                _strip_titles(t.args_model.model_json_schema())
+                if t.args_model is not None
+                else t.schema
+            )
+            lines.append(
+                f"- {t.name}: {t.description}\n  参数: "
+                f"{json.dumps(schema, ensure_ascii=False)}"
+            )
+        return "\n".join(lines)
 
     async def call(self, name: str, args: dict,
                    timeout: float = DEFAULT_TIMEOUT) -> str:
         tool = self._tools.get(name)
         if tool is None:
             return f"ERROR: 未知工具 {name}，可用: {self.names()}"
+        if tool.args_model is not None:
+            try:
+                args = tool.args_model.model_validate(args).model_dump()
+            except ValidationError as exc:
+                first = exc.errors()[0]
+                loc = ".".join(str(part) for part in first.get("loc", ()))
+                prefix = f"{loc}: " if loc else ""
+                return f"ERROR: 参数校验失败: {prefix}{first.get('msg', '')}"
         try:
             result = await asyncio.wait_for(tool.fn(**args), timeout=timeout)
             return json.dumps(result, ensure_ascii=False, default=str)[:MAX_OBS_CHARS]

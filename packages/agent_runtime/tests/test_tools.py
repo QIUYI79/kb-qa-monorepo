@@ -1,5 +1,6 @@
 import asyncio
 
+from agent_runtime.runtime import ToolRegistry
 from agent_runtime.tools import make_calc_tool, make_refuse_tool, make_retrieve_tool
 
 
@@ -37,3 +38,31 @@ def test_refuse_tool_returns_explicit_refusal():
         "refused": True,
         "reason": "no evidence",
     }
+
+
+def _registry_with_default_tools():
+    registry = ToolRegistry()
+    registry.register(make_retrieve_tool(FakeKbqa()))
+    registry.register(make_calc_tool())
+    registry.register(make_refuse_tool())
+    return registry
+
+
+def test_retrieve_question_wrong_type_returns_error_string():
+    registry = _registry_with_default_tools()
+    result = asyncio.run(registry.call("retrieve", {"question": 123}))
+    assert result.startswith("ERROR: 参数校验失败")
+
+
+def test_calc_expression_too_long_returns_error_string():
+    registry = _registry_with_default_tools()
+    result = asyncio.run(
+        registry.call("calc", {"expression": "1+" * 100 + "1"})
+    )
+    assert result.startswith("ERROR: 参数校验失败")
+
+
+def test_retrieve_empty_question_returns_error_string():
+    registry = _registry_with_default_tools()
+    result = asyncio.run(registry.call("retrieve", {"question": ""}))
+    assert result.startswith("ERROR: 参数校验失败")
