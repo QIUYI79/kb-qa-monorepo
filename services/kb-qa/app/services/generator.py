@@ -1,10 +1,15 @@
 """LLM 生成回答逻辑"""
 """generator: 检索片段 + 问题 → 带 [n] 引用的答案。"""
+import logging
 import re
+import time
 
 import httpx
 
 from app.config import get_api_key, get_env
+from app.services.llm_call_log import log_llm_call
+
+log = logging.getLogger(__name__)
 
 _SYSTEM = (
     "你是企业知识库问答助手。只能依据用户提供的资料回答；"
@@ -19,28 +24,74 @@ _USER_TMPL = """资料：
 
 请简明回答（不超过 5 句），并在每个结论后标注来源编号，编号只能来自上面资料。"""
 
+# 2.3：1 个 few-shot（虚构示例），示范「结论后标 [n]、编号只来自资料」
+_FEW_SHOT = [
+    {
+        "role": "user",
+        "content": (
+            "资料：\n[1] (d1#0) 预检请求使用 OPTIONS 方法发起。\n\n"
+            "问题：预检请求用什么 HTTP 方法发起？\n\n"
+            "请简明回答（不超过 5 句），并在每个结论后标注来源编号，编号只能来自上面资料。"
+        ),
+    },
+    {
+        "role": "assistant",
+        "content": "预检请求使用 OPTIONS 方法发起[1]。",
+    },
+]
+
+
+def _default_temperature() -> float:
+    raw = get_env("LLM_TEMPERATURE", "0.2") or "0.2"
+    try:
+        return float(raw)
+    except ValueError:
+        return 0.2
+
 
 class ChatClient:
     """硅基流动 OpenAI 兼容 chat 接口的最小封装。"""
 
     def __init__(self, base_url: str | None = None, model: str | None = None,
-                 timeout: float = 60.0):
+                 timeout: float = 60.0, feature: str = "generate",
+                 http_client: httpx.Client | None = None):
         self._api_key = get_api_key()          # 本项目单平台单 key，复用兜底链
         self._base_url = (base_url or get_env(
             "LLM_BASE_URL", "https://api.siliconflow.cn/v1")).rstrip("/")
         self._model = model or get_env("LLM_MODEL", "deepseek-ai/DeepSeek-V3")
-        self._client = httpx.Client(timeout=timeout)
+        self._feature = feature
+        self._client = http_client or httpx.Client(timeout=timeout)
 
     def chat(self, messages: list[dict], **extra) -> str:
+        payload = {"model": self._model, "messages": messages,
+                   "temperature": extra.pop("temperature", _default_temperature()),
+                   **extra}
+        if "max_tokens" not in payload:
+            default_max_tokens = get_env("LLM_MAX_TOKENS")
+            if default_max_tokens:
+                try:
+                    payload["max_tokens"] = int(default_max_tokens)
+                except ValueError:
+                    log.warning("LLM_MAX_TOKENS=%r 不是整数，已忽略",
+                                default_max_tokens)
+        t0 = time.perf_counter()
         resp = self._client.post(
             f"{self._base_url}/chat/completions",
             headers={"Authorization": f"Bearer {self._api_key}"},
-            json={"model": self._model, "messages": messages,
-                  "temperature": extra.pop("temperature", 0.2), **extra},
+            json=payload,
         )
+        latency_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code != 200:
+            log_llm_call(self._feature, self._model, None, latency_ms,
+                         ok=False, error=f"HTTP {resp.status_code}")
             raise RuntimeError(f"LLM 请求失败 {resp.status_code}: {resp.text[:200]}")
-        return resp.json()["choices"][0]["message"]["content"]
+        data = resp.json()
+        choice = data["choices"][0]
+        log_llm_call(self._feature, self._model, data.get("usage"),
+                     latency_ms, ok=True)
+        if choice.get("finish_reason") == "length":
+            log.warning("回答被 max_tokens 截断（finish_reason=length），可能不完整")
+        return choice["message"]["content"]
 
 
 def build_context(hits: list[dict]) -> str:
@@ -54,6 +105,7 @@ def build_context(hits: list[dict]) -> str:
 def build_messages(question: str, hits: list[dict]) -> list[dict]:
     return [
         {"role": "system", "content": _SYSTEM},
+        *_FEW_SHOT,
         {"role": "user", "content": _USER_TMPL.format(
             context=build_context(hits), question=question)},
     ]

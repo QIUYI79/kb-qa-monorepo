@@ -63,7 +63,7 @@ def _render_trace(trace: list[dict]) -> str:
 
 def make_decide(client: ChatClient | None = None,
                 max_retry: int = MAX_DECIDE_RETRY):
-    _client = client or ChatClient()
+    _client = client or ChatClient(feature="decide-legacy")
     _json_mode = get_env("LLM_JSON_MODE", "1") == "1"     # 0.3 实测不支持就设 0
 
     def _chat_once(prompt: str) -> str:
