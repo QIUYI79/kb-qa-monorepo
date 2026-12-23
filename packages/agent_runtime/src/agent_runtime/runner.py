@@ -99,6 +99,7 @@ async def run_rag_agent(
     require_citations: bool = True,
     extra_tools: list[Tool] | None = None,
     decide_fn: Callable[..., Awaitable[dict]] | None = None,
+    session_id: str | None = None,
 ) -> AgentResult:
     if not question or not question.strip():
         raise ValueError("question 不能为空")
@@ -116,7 +117,7 @@ async def run_rag_agent(
                 return fast_result
 
         current_question = question
-        decide = decide_fn or make_decide()
+        decide = decide_fn or make_decide(session_id=session_id)
 
         for attempt in range(max_verifier_retry + 1):
             collected: list[dict] = []
