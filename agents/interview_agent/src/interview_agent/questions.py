@@ -151,7 +151,12 @@ def make_question_tool() -> Tool:
 
     return Tool(
         name="pick_question",
-        description="从内置面试题库中按岗位/主题/难度抽取一道题，用于模拟面试出题。",
+        description=(
+            "从内置面试题库中按岗位 role（ai_agent/backend/testing/general）、"
+            "主题 topic、难度 difficulty（easy/medium/hard）抽取一道面试题，"
+            "可用 exclude_ids 排除已问过的题。用户要求出题、来一道题或开始模拟面试时使用。"
+            "不要用于给回答打分。"
+        ),
         schema={
             "type": "object",
             "properties": {
@@ -175,7 +180,8 @@ def make_score_tool() -> Tool:
         name="score_answer",
         description=(
             "按题目关键要点给候选人的回答打 0-100 分并返回缺失要点，用于模拟面试评分。"
-            "优先传 question_id；如果不知道 id，可以传题目原文 question 自动匹配。"
+            "必须传 answer；优先传 question_id，不知道 id 时可以传题目原文 question 自动匹配。"
+            "用户要求评价、批改或给回答打分时使用；不要用于抽题或知识检索。"
         ),
         schema={
             "type": "object",

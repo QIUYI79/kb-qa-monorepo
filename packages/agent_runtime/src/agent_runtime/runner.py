@@ -10,6 +10,7 @@ from typing import Awaitable, Callable
 from .citations import check_citations, extract_citations
 from .kbqa_client import KbqaClient
 from .llm import make_decide
+from .memory import LongTermMemory, SessionMemory
 from .router import route_question
 from .runtime import AgentRuntime, AgentState, Tool, ToolRegistry
 from .tools import make_calc_tool, make_refuse_tool, make_retrieve_tool
@@ -100,11 +101,27 @@ async def run_rag_agent(
     extra_tools: list[Tool] | None = None,
     decide_fn: Callable[..., Awaitable[dict]] | None = None,
     session_id: str | None = None,
+    session_memory: SessionMemory | None = None,
+    long_term_memory: LongTermMemory | None = None,
+    user_id: str | None = None,
 ) -> AgentResult:
     if not question or not question.strip():
         raise ValueError("question 不能为空")
 
+    def _remember(answer: str) -> None:
+        if session_memory is not None:
+            session_memory.append("user", question)
+            session_memory.append("assistant", answer)
+
     convo = list(history or [])
+    if session_memory is not None:
+        # 会话记忆作为 history 的唯一来源（已包含压缩摘要 + 最近消息）
+        convo = session_memory.to_messages()
+    ctx = dict(context or {})
+    if long_term_memory is not None and user_id:
+        facts = long_term_memory.recall(user_id, question)
+        if facts:
+            ctx["long_term_memory"] = facts
     async with KbqaClient(base_url=base_url, token=token) as client:
         route = route_question(question, convo) if enable_fast_path else "agent"
         if route == "fast":
@@ -114,6 +131,7 @@ async def run_rag_agent(
                 require_citations=require_citations,
             )
             if fast_result is not None:
+                _remember(fast_result.answer)
                 return fast_result
 
         current_question = question
@@ -132,7 +150,7 @@ async def run_rag_agent(
             state = await AgentRuntime(decide, registry).run(
                 AgentState(
                     goal=current_question,
-                    context=context or {},
+                    context=ctx,
                     history=convo,
                     max_steps=max_steps,
                 )
@@ -156,6 +174,7 @@ async def run_rag_agent(
             )
 
             if verdict.action == "accept":
+                _remember(state.answer)
                 return AgentResult(
                     answer=state.answer,
                     citations=citations,
@@ -167,6 +186,7 @@ async def run_rag_agent(
                 )
 
             if verdict.action != "retry" or attempt == max_verifier_retry:
+                _remember(SAFE_REFUSAL)
                 return AgentResult(
                     answer=SAFE_REFUSAL,
                     citations=[],
