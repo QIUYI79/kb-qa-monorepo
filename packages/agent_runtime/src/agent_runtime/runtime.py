@@ -67,6 +67,9 @@ class ToolRegistry:
         tool = self._tools.get(name)
         if tool is None:
             return f"ERROR: 未知工具 {name}，可用: {self.names()}"
+        if not isinstance(args, dict):
+            return (f"ERROR: 参数必须是 JSON 对象，收到 "
+                    f"{type(args).__name__}")
         if tool.args_model is not None:
             try:
                 args = tool.args_model.model_validate(args).model_dump()
@@ -96,15 +99,19 @@ class AgentState:
     finished: bool = False
     refused: bool = False
     answer: str = ""
+    stop_reason: str = ""
 
 
 class AgentRuntime:
     def __init__(self, decide_fn: Callable[..., Awaitable[dict]],
-                 registry: ToolRegistry) -> None:
+                 registry: ToolRegistry, *, max_same_action: int = 3) -> None:
         self._decide = decide_fn
         self.registry = registry
+        # 4.3：连续相同 (tool, args) 达到该次数即判定无进展，提前退出。
+        self.max_same_action = max(2, int(max_same_action))
 
     async def run(self, state: AgentState) -> AgentState:
+        same_counts: dict[str, int] = {}
         while not state.finished and state.step < state.max_steps:
             state.step += 1
             try:
@@ -119,6 +126,7 @@ class AgentRuntime:
                 log.exception("decide 执行失败")
                 state.answer = "抱歉，本次决策失败，未能得到可靠依据。"
                 state.refused = True
+                state.stop_reason = "decide_error"
                 state.trace.append({
                     "type": "error",
                     "step": state.step,
@@ -132,6 +140,7 @@ class AgentRuntime:
             if action == "finish":
                 state.answer = decision.get("answer", "")
                 state.finished = True
+                state.stop_reason = "finished"
                 state.trace.append({"type": "finish",
                                     "thought": decision.get("thought", "")})
                 break
@@ -139,6 +148,11 @@ class AgentRuntime:
             if action == "tool":
                 tool_name = decision.get("tool")
                 args = decision.get("args") or {}
+                fingerprint = json.dumps(
+                    [tool_name, args], ensure_ascii=False,
+                    sort_keys=True, default=str,
+                )
+                same_counts[fingerprint] = same_counts.get(fingerprint, 0) + 1
                 if not tool_name:
                     obs = "ERROR: action=tool 但缺少 tool 字段"
                 else:
@@ -151,6 +165,20 @@ class AgentRuntime:
                     "args": args,
                     "obs": obs,
                 })
+                if same_counts[fingerprint] >= self.max_same_action:
+                    state.refused = True
+                    state.stop_reason = "no_progress"
+                    state.answer = (
+                        "抱歉，连续多次重复相同的工具调用且没有新进展，"
+                        "未能得到可靠依据。"
+                    )
+                    state.trace.append({
+                        "type": "no_progress",
+                        "step": state.step,
+                        "tool": tool_name,
+                        "args": args,
+                    })
+                    break
                 continue
 
             obs = f"ERROR: 未知 action {action!r}，只能是 'tool' 或 'finish'"
@@ -163,7 +191,9 @@ class AgentRuntime:
                 "obs": obs,
             })
 
+        if not state.finished and not state.refused:
+            state.stop_reason = "max_steps"
         if not state.finished:
-            state.answer = "抱歉，本次检索未能得到可靠依据。"
+            state.answer = state.answer or "抱歉，本次检索未能得到可靠依据。"
             state.refused = True
         return state

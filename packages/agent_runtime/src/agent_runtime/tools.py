@@ -2,17 +2,19 @@
 import ast
 import operator
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .kbqa_client import KbqaClient
 from .runtime import Tool
 
 
 class RetrieveArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     question: str = Field(min_length=1, description="要在知识库检索的问题")
 
 
 class CalcArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     expression: str = Field(
         min_length=1,
         max_length=200,
@@ -21,6 +23,7 @@ class CalcArgs(BaseModel):
 
 
 class RefuseArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     reason: str = Field(default="", description="拒答的理由")
 
 
@@ -90,7 +93,11 @@ def make_retrieve_tool(
 
     return Tool(
         name="retrieve",
-        description="从企业知识库检索与问题相关的片段。回答知识类问题前必须先调用。",
+        description=(
+            "从企业技术知识库（HTTP/CORS、Docker、Redis、FastAPI、Python 等文档）"
+            "检索与问题相关的原文片段。用户问概念、原理、配置、区别对比等知识类问题，"
+            "需要依据知识库作答时先调用本工具。不要用于纯算术计算、抽面试题或给回答打分。"
+        ),
         schema={
             "type": "object",
             "properties": {"question": {"type": "string"}},
@@ -113,7 +120,10 @@ def make_calc_tool() -> Tool:
 
     return Tool(
         name="calc",
-        description="计算数学表达式，如 12*(3+4)。只支持数字与 + - * / ( )。",
+        description=(
+            "计算纯数学表达式（只支持数字与 + - * / ( )），例如 12*(3+4)。"
+            "当用户要求算术运算、算比例或差值时使用。不要用于概念问答或检索知识库。"
+        ),
         schema={
             "type": "object",
             "properties": {"expression": {"type": "string"}},
@@ -130,7 +140,10 @@ def make_refuse_tool() -> Tool:
 
     return Tool(
         name="refuse",
-        description="知识库中没有相关资料、无法回答时调用，明确拒答而不是编造。",
+        description=(
+            "当用户问题超出知识库范围、检索后仍无依据，或你无法可靠回答时调用，"
+            "明确拒答而不是编造。用户要求计算、出题、打分或正常知识问答时不要调用。"
+        ),
         schema={
             "type": "object",
             "properties": {"reason": {"type": "string"}},

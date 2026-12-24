@@ -7,6 +7,7 @@ The server is intentionally local/stdio. Tenant identity is supplied by the
 trusted Agent client through a server-side closure, not by the LLM tool schema.
 """
 from functools import lru_cache
+import json
 
 from mcp.server.fastmcp import FastMCP
 
@@ -52,6 +53,35 @@ def create_server(*, store=None, embedder=None) -> FastMCP:
     def retrieve(question: str, tenant_id: str, top_k: int = 3) -> dict:
         return retrieve_knowledge(
             question, tenant_id, top_k, store=store, embedder=embedder
+        )
+
+    # MCP 三类能力示例：resource（只读资源）、prompt（提示词模板）、tool（可执行工具）
+    @server.resource(
+        "kb://guide",
+        name="kb_usage_guide",
+        description="kb-qa MCP server 的使用说明与可用能力清单",
+        mime_type="application/json",
+    )
+    def kb_guide() -> str:
+        return json.dumps(
+            {
+                "server": "kb-qa-knowledge",
+                "capabilities": ["resource", "prompt", "tool"],
+                "tools": ["retrieve"],
+                "note": "tenant_id 由可信客户端注入，不来自 LLM 参数",
+            },
+            ensure_ascii=False,
+        )
+
+    @server.prompt(
+        name="answer_style",
+        description="生成带引用编号的知识库回答风格提示词",
+    )
+    def answer_style(question: str) -> str:
+        return (
+            "请只依据知识库检索结果回答问题，每个实质结论后用 [n] 标注引用编号；"
+            "资料不足时直接说「资料中没有提及」，不要编造。\n"
+            f"用户问题：{question}"
         )
 
     return server
