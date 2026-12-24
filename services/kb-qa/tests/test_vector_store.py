@@ -88,3 +88,67 @@ def test_query_recovers_after_worker_wrote_in_another_process(tmp_path, monkeypa
         # 清掉指向 tmp_path 的单例，别污染后面的用例
         vs._persistent_client.cache_clear()
         SharedSystemClient.clear_system_cache()
+
+
+# ─────────────── 3.4 / 3.7：extra_meta、where 过滤、get_all ───────────────
+
+def test_add_extra_meta_and_query_where_filters(store):
+    store.add("1", "d1", ["块A"], [[0.1, 0.2, 0.3]], extra_meta={"doc_type": "md"})
+    store.add("1", "d2", ["块B"], [[0.1, 0.2, 0.3]], extra_meta={"doc_type": "pdf"})
+
+    pdf = store.query("1", [0.1, 0.2, 0.3], top_k=10, where={"doc_type": "pdf"})
+    assert [h["text"] for h in pdf] == ["块B"]
+    md = store.query("1", [0.1, 0.2, 0.3], top_k=10, where={"doc_type": "md"})
+    assert [h["text"] for h in md] == ["块A"]
+
+
+def test_query_where_cannot_break_tenant_isolation(store):
+    store.add("1", "d1", ["T1"], [[0.1, 0.2, 0.3]], extra_meta={"doc_type": "md"})
+    store.add("2", "d2", ["T2"], [[0.1, 0.2, 0.3]], extra_meta={"doc_type": "md"})
+    # where 里塞 tenant_id=2 也没用：tenant 始终由服务端注入
+    hits = store.query("1", [0.1, 0.2, 0.3], top_k=10,
+                       where={"doc_type": "md", "tenant_id": "2"})
+    assert [h["text"] for h in hits] == ["T1"]
+
+
+def test_add_per_chunk_metas_and_get_all(store):
+    store.add("1", "d1", ["A0", "A1"], [[0.1, 0.2, 0.3]] * 2,
+              metas=[{"parent_text": "P0"}, {"parent_text": "P1"}],
+              extra_meta={"doc_type": "md"})
+    store.add("2", "d2", ["B0"], [[0.1, 0.2, 0.3]])
+
+    rows = store.get_all("1")
+    assert {r["text"] for r in rows} == {"A0", "A1"}
+    assert all(r["chunk_id"] and r["meta"]["doc_type"] == "md" for r in rows)
+    assert {r["meta"]["parent_text"] for r in rows} == {"P0", "P1"}
+    # 租户隔离：get_all 只拿自己租户的
+    assert {r["text"] for r in store.get_all("2")} == {"B0"}
+    with pytest.raises(ValueError, match="tenant_id"):
+        store.get_all("")
+
+
+def test_run_ingest_writes_doc_type_and_parent_text(tmp_path, monkeypatch):
+    from app.services.ingest import run_ingest
+
+    p = tmp_path / "a.md"
+    p.write_text("# 标题\n\n" + "这是一句用来测试父子块切分的句子。" * 30, encoding="utf-8")
+
+    class FakeStore:
+        def __init__(self):
+            self.kw = None
+
+        def add(self, **kw):
+            self.kw = kw
+            return len(kw["chunks"])
+
+    class Emb:
+        def embed(self, text):
+            return [0.1, 0.2]
+
+    monkeypatch.setenv("PARENT_CHILD", "1")
+    monkeypatch.setenv("SPLITTER", "markdown")
+    store = FakeStore()
+    n = run_ingest(p, "1", "9", store, Emb(), chunk_size=50, overlap=10, doc_type="md")
+    assert n == len(store.kw["chunks"]) and n > 1
+    assert store.kw["extra_meta"] == {"doc_type": "md"}
+    assert all("parent_text" in m and len(m["parent_text"]) >= 1 for m in store.kw["metas"])

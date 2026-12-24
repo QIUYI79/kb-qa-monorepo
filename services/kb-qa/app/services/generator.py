@@ -95,9 +95,14 @@ class ChatClient:
 
 
 def build_context(hits: list[dict]) -> str:
-    """把片段编号成 [1][2][3]，并带上来源定位。"""
+    """把片段编号成 [1][2][3]，并带上来源定位。
+
+    父块（PARENT_CHILD=1 入库时 child 的 meta 里带 parent_text）优先放父块原文：
+    子块命中负责「准」，父块上下文负责「全」。
+    """
     return "\n\n".join(
-        f"[{i}] ({h['meta']['doc_id']}#{h['meta']['chunk_index']}) {h['text']}"
+        f"[{i}] ({h['meta']['doc_id']}#{h['meta']['chunk_index']}) "
+        f"{h['meta'].get('parent_text') or h['text']}"
         for i, h in enumerate(hits, start=1)
     )
 

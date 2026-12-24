@@ -63,3 +63,29 @@ def test_rag_answer_empty_hits_returns_404(monkeypatch):
     monkeypatch.setattr(rag, "retrieve", lambda *args, **kwargs: [])
     resp = _client().post("/api/v1/rag/answer", json={"question": "unknown"})
     assert resp.status_code == 404
+
+
+def test_retrieve_api_passes_doc_type_and_doc_id_as_filters(monkeypatch):
+    """3.7：RetrieveIn 的 doc_type/doc_id 组装成 filters 透传给 retrieve；不传 = None。"""
+    seen = {}
+
+    def fake_retrieve(question, tenant, embedder, store, top_k=3, filters=None, llm=None):
+        seen["filters"] = filters
+        return _hits()
+
+    monkeypatch.setattr(rag, "retrieve", fake_retrieve)
+    client = _client()
+
+    resp = client.post("/api/v1/retrieve",
+                       json={"question": "CORS", "doc_type": "md", "doc_id": "10"})
+    assert resp.status_code == 200, resp.text
+    assert seen["filters"] == {"doc_type": "md", "doc_id": "10"}
+
+    resp = client.post("/api/v1/retrieve", json={"question": "CORS"})
+    assert resp.status_code == 200, resp.text
+    assert seen["filters"] is None
+
+    # 字段超长 / 非法类型被 Pydantic 拦下
+    bad = client.post("/api/v1/retrieve",
+                      json={"question": "CORS", "doc_type": "x" * 17})
+    assert bad.status_code == 422

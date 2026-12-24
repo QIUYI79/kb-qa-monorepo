@@ -55,3 +55,36 @@ def rewrite(question: str, llm=None) -> str:
         return out or question
     except Exception:
         return question
+
+
+# ───────────────────────── HyDE（假想答案检索） ─────────────────────────
+# 先让 LLM 写一段「假想的答案文档」，拿它去检索：短问题/口语问题缺关键词，
+# 假想答案能补上文档里会出现的那类术语，拉近 query 与文档的向量距离。
+_HYDE_SYSTEM = (
+    "你是检索用的假设答案生成器。针对用户问题写一段 100 字以内、"
+    "像知识库文档一样的说明文字，尽量包含可能出现在文档里的关键术语。"
+    "只输出这段文字本身，不要解释，不要加标题。"
+)
+
+
+def hyde_enabled() -> bool:
+    return os.environ.get("HYDE", "0") == "1"
+
+
+def hyde(question: str, llm=None) -> str:
+    """HYDE=1 时生成假想答案段落；关闭 / 失败返回空串（调用方回退原问题）。"""
+    if not hyde_enabled():
+        return ""
+    try:
+        if llm is None:
+            from app.services.generator import ChatClient
+            llm = ChatClient(timeout=15.0, feature="hyde")
+        out = llm.chat(
+            [{"role": "system", "content": _HYDE_SYSTEM},
+             {"role": "user", "content": question}],
+            temperature=0.3,
+            max_tokens=256,
+        ).strip().strip('"').strip()
+        return out
+    except Exception:
+        return ""
