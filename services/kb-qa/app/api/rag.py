@@ -31,6 +31,14 @@ class RetrieveIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     question: str = Field(min_length=1, max_length=500)
     top_k: int = Field(default=3, ge=1, le=10)
+    # 3.7 元数据过滤：可选等值条件；tenant 永远来自 JWT，不从 body 取
+    doc_type: str | None = Field(default=None, max_length=16)
+    doc_id: str | None = Field(default=None, max_length=32)
+
+
+def _filters_of(body) -> dict | None:
+    f = {k: v for k, v in {"doc_type": body.doc_type, "doc_id": body.doc_id}.items() if v}
+    return f or None
 
 
 class HitOut(BaseModel):
@@ -48,6 +56,8 @@ class RagAnswerIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     question: str = Field(min_length=1, max_length=500)
     top_k: int = Field(default=3, ge=1, le=10)
+    doc_type: str | None = Field(default=None, max_length=16)
+    doc_id: str | None = Field(default=None, max_length=32)
 
 
 class SourceOut(BaseModel):
@@ -74,7 +84,8 @@ def _hit_out(hit: dict) -> HitOut:
 @router.post("/retrieve", response_model=RetrieveOut)
 def retrieve_api(body: RetrieveIn, tenant: str = Depends(get_current_tenant)):
     hits = retrieve(
-        body.question, tenant, _get_embedder(), _get_store(), top_k=body.top_k
+        body.question, tenant, _get_embedder(), _get_store(), top_k=body.top_k,
+        filters=_filters_of(body),
     )
     return RetrieveOut(hits=[_hit_out(hit) for hit in hits])
 
@@ -82,7 +93,8 @@ def retrieve_api(body: RetrieveIn, tenant: str = Depends(get_current_tenant)):
 @router.post("/rag/answer", response_model=RagAnswerOut)
 def rag_answer_api(body: RagAnswerIn, tenant: str = Depends(get_current_tenant)):
     hits = retrieve(
-        body.question, tenant, _get_embedder(), _get_store(), top_k=body.top_k
+        body.question, tenant, _get_embedder(), _get_store(), top_k=body.top_k,
+        filters=_filters_of(body),
     )
     if not hits:
         raise HTTPException(status_code=404, detail="未找到相关内容")
