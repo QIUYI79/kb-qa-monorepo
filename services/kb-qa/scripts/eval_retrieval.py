@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-r"""3.8 独立检索评测：30 题 × 10 配置，hit@1/3/5 + 组覆盖率 + MRR + 平均耗时。
+r"""3.8 独立检索评测：30 题 × 11 配置，hit@1/3/5 + 组覆盖率 + MRR + 平均耗时。
 
 口径（跑之前写死，跑完不改）：
 - 题库：直接复用 _bench_mode.CASES 的 30 题（20 单跳 + 10 多跳，顺序不变，不改 _bench_mode.py）
@@ -103,6 +103,8 @@ CONFIGS = [
     {"name": "markdown 切分", "index": "markdown", "env": {}},
     {"name": "markdown+父子块", "index": "parent_child", "env": {}},
     {"name": "+改写 QUERY_REWRITE=1", "index": "fixed", "env": {"QUERY_REWRITE": "1"}},
+    {"name": "+改写(全量 ALL)", "index": "fixed",
+     "env": {"QUERY_REWRITE": "1", "QUERY_REWRITE_ALL": "1"}},
     {"name": "+HyDE HYDE=1", "index": "fixed", "env": {"HYDE": "1"}},
     {"name": "+拆解 QUERY_DECOMPOSE=1", "index": "fixed", "env": {"QUERY_DECOMPOSE": "1"}},
     {"name": "+rerank RERANK=1", "index": "fixed", "env": {"RERANK": "1"}},
