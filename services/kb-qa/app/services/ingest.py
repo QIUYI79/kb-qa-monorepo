@@ -29,12 +29,20 @@ def build_chunks(path: str | Path, size: int = 200, overlap: int = 50,
     return split(text, size=size, overlap=overlap)
 
 
-def compute_fingerprint(md5: str, chunk_size: int, overlap: int, embed_model: str) -> str:
-    """幂等键：文件内容 + 切片参数 + embedding 模型。
+def compute_fingerprint(md5: str, chunk_size: int, overlap: int, embed_model: str,
+                        splitter: str | None = None,
+                        parent_child: bool | None = None) -> str:
+    """幂等键：文件内容 + 切片参数 + embedding 模型 + 切分策略。
 
-    只判 md5 不够 —— 改了 chunk_size 或换了模型，旧向量就不兼容，必须整体重跑。
+    只判 md5 不够 —— 改了 chunk_size、换了模型或换了切分策略
+    （SPLITTER / PARENT_CHILD），旧向量就不兼容，必须整体重跑。
+    splitter / parent_child 不传时读当前 env，与 run_ingest 实际策略一致。
     """
-    raw = f"{md5}|{chunk_size}|{overlap}|{embed_model}"
+    if splitter is None:
+        splitter = _strategy()
+    if parent_child is None:
+        parent_child = os.environ.get("PARENT_CHILD") == "1"
+    raw = f"{md5}|{chunk_size}|{overlap}|{embed_model}|{splitter}|{int(parent_child)}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
