@@ -42,6 +42,19 @@ def _reset_persistent_client() -> None:
     SharedSystemClient.clear_system_cache()
 
 
+def _tenant_where(tenant_id: str, where: dict | None) -> dict:
+    """tenant_id 永远服务端注入；where 里的 tenant_id 会被丢弃，不能越权覆盖。"""
+    if not where:
+        return {"tenant_id": tenant_id}
+    extra = [
+        {k: v} for k, v in where.items()
+        if k != "tenant_id" and v is not None
+    ]
+    if not extra:
+        return {"tenant_id": tenant_id}
+    return {"$and": [{"tenant_id": tenant_id}, *extra]}
+
+
 class VectorStore:
     def __init__(self, client=None, collection_name: str = "kb_chunks"):
         # 默认持久化；内存版只能由测试显式注入。
@@ -75,7 +88,9 @@ class VectorStore:
         return list(got["ids"])
 
     def add(self, tenant_id: str, doc_id: str,
-            chunks: list[str], vectors: list[list[float]]) -> int:
+            chunks: list[str], vectors: list[list[float]],
+            metas: list[dict] | None = None,
+            extra_meta: dict | None = None) -> int:
         # ✅ 新增这一行：强制转为字符串，防御外部传入 int
         tenant_id = str(tenant_id)
 
@@ -88,25 +103,36 @@ class VectorStore:
         if old_ids:
             coll.delete(ids=old_ids)
 
+        # 元数据：基础三字段 + 共享额外字段（doc_type 等）+ 每块额外字段（parent_text 等）
+        metadatas = []
+        for i in range(len(chunks)):
+            meta = {"tenant_id": tenant_id, "doc_id": doc_id, "chunk_index": i}
+            if extra_meta:
+                meta.update({k: v for k, v in extra_meta.items() if v is not None})
+            if metas and i < len(metas) and metas[i]:
+                meta.update(metas[i])
+            metadatas.append(meta)
+
         # ② ID 带租户前缀：不同租户上传同名文件不再撞车
         #    ③ 用 upsert：同 ID 重复写变成覆盖，不再静默丢弃
         coll.upsert(
             ids=[f"{tenant_id}:{doc_id}:{i}" for i in range(len(chunks))],
             documents=chunks,
             embeddings=vectors,
-            metadatas=[{"tenant_id": tenant_id, "doc_id": doc_id,
-                        "chunk_index": i} for i in range(len(chunks))],
+            metadatas=metadatas,
         )
         return len(chunks)
 
     def query(self, tenant_id: str, query_vector: list[float],
-              top_k: int = 3) -> list[dict]:
+              top_k: int = 3, where: dict | None = None) -> list[dict]:
+        """tenant_id 强制注入；where 只接受等值条件（doc_type/doc_id…），不能覆盖 tenant_id。"""
         tenant_id = str(tenant_id)
 
         if not tenant_id:
             raise ValueError("tenant_id 不能为空")            # 漏传直接炸
+        cond = _tenant_where(tenant_id, where)
         try:
-            return self._query_once(tenant_id, query_vector, top_k)
+            return self._query_once(tenant_id, query_vector, top_k, cond)
         except chromadb.errors.InternalError:
             # 测试注入的 client 是单进程内存版，不会有跨进程索引过期，原样抛
             if self._injected_client is not None:
@@ -115,10 +141,10 @@ class VectorStore:
             # 重置 client 重新从磁盘读一次再试；还不行就把异常抛出去。
             log.warning("chroma query 失败（疑似跨进程写入后本进程索引过期），重置 client 重试一次")
             _reset_persistent_client()
-            return self._query_once(tenant_id, query_vector, top_k)
+            return self._query_once(tenant_id, query_vector, top_k, cond)
 
     def _query_once(self, tenant_id: str, query_vector: list[float],
-                    top_k: int) -> list[dict]:
+                    top_k: int, cond: dict | None = None) -> list[dict]:
         coll = self._coll()
         total = coll.count()
         if total == 0:
@@ -130,13 +156,27 @@ class VectorStore:
             # "Number of requested results is greater than number of elements"。
             # 交给 Chroma 自己截断，不足 top_k 就少返回几条。
             n_results=top_k,
-            where={"tenant_id": tenant_id},                  # ★ 强制注入
+            where=cond or {"tenant_id": tenant_id},           # ★ 强制注入
         )
         return [
             {"chunk_id": cid, "text": doc, "score": dist, "meta": meta}
             for cid, doc, dist, meta in zip(
                 res["ids"][0], res["documents"][0],
                 res["distances"][0], res["metadatas"][0],
+            )
+        ]
+
+    def get_all(self, tenant_id: str) -> list[dict]:
+        """取某租户全部块（BM25 混合检索建索引、离线评测用）。无 score。"""
+        tenant_id = str(tenant_id)
+        if not tenant_id:
+            raise ValueError("tenant_id 不能为空")
+        got = self._coll().get(where={"tenant_id": tenant_id})
+        return [
+            {"chunk_id": cid, "text": doc, "meta": meta or {}}
+            for cid, doc, meta in zip(
+                got.get("ids") or [], got.get("documents") or [],
+                got.get("metadatas") or [],
             )
         ]
 

@@ -8,6 +8,7 @@ PyJWT>=2.8
 bcrypt>=4.0
 requests
 mcp>=1.30,<2
+pypdf>=4.0
 
 # Keep Celery/Kombu pinned to 5.4.x for local Redis 5 compatibility.
 # Redis 7 can use Celery 5.7 later.

@@ -7,6 +7,7 @@ worker 是独立进程 —— 不共享 FastAPI 的 SQLAlchemy session，
 解析/分块/向量化全在 app/services/ingest.py。
 """
 import logging
+from pathlib import Path
 
 from sqlalchemy import select
 
@@ -105,13 +106,15 @@ def ingest_document(self, document_id: int) -> dict:
 
         # ── 业务全在 service 层
         store = VectorStore(collection_name="kb_chunks_v2")
+        doc_type = Path(doc.filename or "").suffix.lower().lstrip(".") or None
         n = run_ingest(file_path=doc.file_path,
                        tenant_id=str(doc.tenant_id),
                        doc_id=str(doc.id),
                        store=store,
                        embedder=embedder,
                        chunk_size=chunk_size,
-                       overlap=overlap)
+                       overlap=overlap,
+                       doc_type=doc_type)
 
         # ── 事务边界 2：向量已落地，才改 DB 状态（反过来会出现"说是 ready 但查不到"）
         doc.ingest_fingerprint = fingerprint
