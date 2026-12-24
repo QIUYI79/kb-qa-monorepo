@@ -41,8 +41,12 @@ def rewrite(question: str, llm=None) -> str:
         return question
     try:
         if llm is None:
+            from app.config import get_env
             from app.services.generator import ChatClient
-            llm = ChatClient(timeout=15.0)
+            # 2.7：改写是简单任务，可单独指定便宜小模型；没设就回退 LLM_MODEL
+            rewrite_model = (get_env("REWRITE_MODEL") or "").strip() or None
+            llm = ChatClient(model=rewrite_model, timeout=15.0,
+                             feature="rewrite")
         out = llm.chat(
             [{"role": "system", "content": _SYSTEM},
              {"role": "user", "content": question}],

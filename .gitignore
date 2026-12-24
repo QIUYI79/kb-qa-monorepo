@@ -15,6 +15,7 @@ dist/
 .ruff_cache/
 
 # kb-qa runtime data
+logs/
 services/kb-qa/chroma_db/
 services/kb-qa/kb.db
 services/kb-qa/data/files/

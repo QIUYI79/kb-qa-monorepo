@@ -18,8 +18,15 @@ def test_build_messages_keeps_question_and_context():
     hits = [{"meta": {"doc_id": "d1", "chunk_index": 0}, "text": "资料A"}]
     msgs = build_messages("问题X", hits)
     assert msgs[0]["role"] == "system" and msgs[0]["content"]
-    assert "资料A" in msgs[1]["content"]
-    assert "问题X" in msgs[1]["content"]
+    assert msgs[-1]["role"] == "user"
+    assert "资料A" in msgs[-1]["content"]
+    assert "问题X" in msgs[-1]["content"]
+
+
+def test_build_messages_includes_few_shot_pair():
+    hits = [{"meta": {"doc_id": "d1", "chunk_index": 0}, "text": "资料A"}]
+    roles = [m["role"] for m in build_messages("问题X", hits)]
+    assert roles == ["system", "user", "assistant", "user"]
 
 
 def test_check_citations_all_valid():
