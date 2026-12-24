@@ -1,6 +1,13 @@
 # kb-qa-monorepo
 
-单仓库、多运行单元的 Agent 平台：
+**多租户 RAG 平台 + 可复用 Agent Runtime + 面试 Agent，单仓库多运行单元。**
+检索质量用自建评测集实测：hit@3 从基线 93.8% 优化至 100%（条件触发查询改写 + rerank），每一步都有消融数据和延迟代价。
+
+![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white)
+![Chroma](https://img.shields.io/badge/Chroma-FF6B6B?style=flat-square)
+![Docker](https://img.shields.io/badge/Docker_Compose-2496ED?style=flat-square&logo=docker&logoColor=white)
+![Tests](https://img.shields.io/badge/tests-160%2B_passed-brightgreen?style=flat-square)
 
 - `services/kb-qa`：多租户 RAG HTTP 服务，负责文档、检索、RAG 回答、JWT 租户隔离和引用溯源。
 - `packages/agent_runtime`：公共 Agent Python 包，负责规划、工具调度、循环、Prompt、verifier 和 `KbqaClient`。
@@ -20,32 +27,52 @@ flowchart LR
     K --> L[LLM API]
 ```
 
-## 目录
+## 评测与优化（实测）
 
-```text
-kb-qa-monorepo/
-├── services/
-│   └── kb-qa/
-├── packages/
-│   └── agent_runtime/
-│       └── src/agent_runtime/
-├── agents/
-│   └── interview_agent/
-│       └── src/interview_agent/
-├── tests/
-│   └── contract/
-├── deploy/
-│   └── docker-compose.yml
-├── scripts/
-├── docs/
-├── pyproject.toml
-├── requirements.txt
-└── README.md
-```
+自建 40 题评测集（事实 16 / 多跳 8 / 口语化 8 / 应拒答 8），同一评测集做消融对比。
+语料与评测集均为自建，绝对值偏乐观，价值在前后对比。
+
+| 配置 | hit@3 | 拒答准确率 | 引用合法率 | 正式题延迟 | 口语题延迟 |
+|---|---|---|---|---|---|
+| baseline（纯向量 top-3） | 93.8% | 100% | 100% | 4–5s | 4–5s |
+| +查询改写（全量） | 96.9% | 100% | 94.7% | 9–13s | 9–13s |
+| +查询改写（条件触发） | 96.9% | 100% | 95.2% | 3.5–5s | 7–12s |
+| +rerank（宽召回 top-10 精排） | 100% | 100% | 100% | 9–11s | 13–15s |
+
+结论：口语化提问是纯向量检索的弱项；查询改写救回召回但全量触发延迟翻倍，
+改为条件触发后收益保留、正式题延迟回落；rerank 救回最后一道至 100%，
+代价是每题多一次精排调用。延迟敏感场景用条件改写，准确率优先叠加 rerank。
+
+其他实测：50 轮对话上下文压缩 15,806 → 1,438 token（−91%）；
+agent 模式 4 次 decide 共 5,130 token，约为 fast 模式 468 的 11 倍；
+流式首字延迟 467ms。
+
+## 设计取舍
+
+- **自研 agent_runtime 而非 LangGraph**：工具注册、decide–act 循环、verifier 都在自己手里，
+  行为可测、依赖可控；代价是生态工具要自己接。面试可展开对比。
+- **租户只从 JWT 推导**：请求体禁止传 `tenant_id`，结构上杜绝越权传参。
+- **引用必须可校验**：答案引用编号超出召回范围即判非法，资料不足走拒答路径，不编造。
+- **改写/rerank 都是环境变量开关**（`QUERY_REWRITE` / `RERANK`），方便消融对比和按场景取舍。
+- **LLM 调用全量记账**：每次调用写 JSONL 成本日志（不记 key、不记 prompt），
+  `scripts/llm_cost_report.py` 按 feature/model 汇总 token 与费用。
 
 ## 快速开始
 
-### 1. 安装依赖
+### Docker Compose（一键）
+
+```bash
+cp .env.example .env   # 填 LLM_API_KEY / SILICONFLOW_API_KEY、JWT_SECRET
+docker compose -f deploy/docker-compose.yml up --build -d
+```
+
+起 4 个容器：redis、kb-qa API、kb-qa Worker、interview_agent。
+浏览器打开 `http://127.0.0.1:8001/` 即可对话（需先登录拿 JWT，见下）。
+
+<details>
+<summary>本地开发（Windows / PowerShell）</summary>
+
+#### 1. 安装依赖
 
 在仓库根目录执行：
 
@@ -55,7 +82,7 @@ python -m venv .venv
 python -m pip install -r requirements.txt
 ```
 
-### 2. 准备环境变量
+#### 2. 准备环境变量
 
 ```powershell
 Copy-Item .env.example .env
@@ -64,7 +91,7 @@ Copy-Item .env.example services\kb-qa\.env
 
 填写 `LLM_API_KEY` / `SILICONFLOW_API_KEY`、`JWT_SECRET` 等信息。业务 Agent 使用根目录 `.env` 中的 `KB_QA_BASE_URL` 和 `KB_QA_TOKEN`。
 
-### 3. 初始化并启动 kb-qa
+#### 3. 初始化并启动 kb-qa
 
 ```powershell
 Push-Location services\kb-qa
@@ -75,7 +102,7 @@ Pop-Location
 
 必须从 `services/kb-qa` 目录启动，否则 SQLite 可能连接到错误的工作目录。
 
-### 4. 放文档并入库（干净 clone 后必做）
+#### 4. 放文档并入库（干净 clone 后必做）
 
 `services/kb-qa/data/files/`、`chroma_db/`、`kb.db` 都在 `.gitignore` 里，干净 clone 下来知识库是空的：`scripts.seed` 只建租户和用户（alice / bob），不灌文档，此时 `/api/v1/retrieve` 返回 `{"hits": []}`。
 
@@ -110,7 +137,7 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/v1/retrieve `
 
 同一租户内按文件 md5 去重，重复上传会得到 409。
 
-### 5. 启动业务 Agent 与聊天页（推荐）
+#### 5. 启动业务 Agent 与聊天页（推荐）
 
 先登录拿 JWT：
 
@@ -134,6 +161,31 @@ $env:KB_QA_BASE_URL = "http://127.0.0.1:8000"
 
 ```powershell
 python -m interview_agent "CORS 和 CSRF 有什么区别？" --mode qa
+```
+
+</details>
+
+## 目录
+
+```text
+kb-qa-monorepo/
+├── services/
+│   └── kb-qa/
+├── packages/
+│   └── agent_runtime/
+│       └── src/agent_runtime/
+├── agents/
+│   └── interview_agent/
+│       └── src/interview_agent/
+├── tests/
+│   └── contract/
+├── deploy/
+│   └── docker-compose.yml
+├── scripts/
+├── docs/
+├── pyproject.toml
+├── requirements.txt
+└── README.md
 ```
 
 ## 对外 API
@@ -248,30 +300,3 @@ python -m pytest tests/contract
 ```powershell
 .\scripts\test.ps1 -Python .\.venv\Scripts\python.exe
 ```
-
-## Docker Compose
-
-```powershell
-docker compose -f deploy/docker-compose.yml up --build -d
-```
-
-- 起 4 个容器：`redis`（宿主机 6380 → 容器 6379，避让本机 6379）、`kb-qa-api`（8000）、`kb-qa-worker`、`interview-agent`（8001）。
-- 数据靠 bind mount 复用宿主机的 `services/kb-qa/{kb.db,chroma_db,data}`：先在宿主机跑过第 2–4 步（key 填好、文档已入库），`up` 后容器里才有向量可查；空库 `/api/v1/retrieve` 同样是 `hits: []`。
-- `interview-agent` 的 build context 是仓库根（它依赖 `packages/agent_runtime`），env 取根 `.env`；compose 把 `KB_QA_BASE_URL` 覆盖成 `http://kb-qa-api:8000`（容器里的 127.0.0.1 是它自己）。
-- 停止：`docker compose -f deploy/docker-compose.yml down`（`redis_data` 命名卷保留）。
-
-## 常见卡点（干净环境实测踩到的）
-
-- 两个 `.env` 都要建（仓库根 + `services/kb-qa`）；key 没填，入库时 embedding 调不通，任务会到 `FAILURE`。
-- kb-qa 必须从 `services/kb-qa` 目录启动（`DATABASE_URL=sqlite:///./kb.db` 是相对路径，换个目录启动会连到另一个新建的空库）。
-- 干净 clone 没文档：不跑第 4 步，`/api/v1/retrieve` 永远 `hits: []`。
-- Redis 没起 → 上传接口 503「任务队列不可用」；Windows 上 celery worker 必须 `-P solo`。
-- 8000 / 8001 被占：`Get-NetTCPConnection -LocalPort 8000 -State Listen` 查占用进程。
-- API 和 worker 是两个进程共用一份 `chroma_db`：worker 写入后，API 进程第一次 query 可能抛 chromadb `InternalError`（内存里的 HNSW 段还是旧的）。`app/core/vector_store.py` 已自动重置 client 并重试一次，日志会打一条 warning。
-- 在仓库根跑 `.\scripts\test.ps1 -Python .\.venv\Scripts\python.exe`：`-Python` 传相对路径时脚本会按仓库根解析成绝对路径（否则进 `services/kb-qa` 后会 CommandNotFoundException）。
-
-## 迁移说明
-
-- 原 `kb-qa` 历史保留在本仓库提交记录中，代码已移动到 `services/kb-qa`。
-- `services/kb-qa/app/agent` 暂时保留，仅用于旧 `/api/chat` 的兼容路径；新业务 Agent 不使用它。
-- 新架构的 Agent 入口是 `agents/interview_agent`，知识访问只走 `/api/v1/*` HTTP 接口。
