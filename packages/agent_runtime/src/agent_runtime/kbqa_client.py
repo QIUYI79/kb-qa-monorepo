@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 
 from .config import get_env
+from .observability import trace_headers, trace_span
 
 
 class KbqaClient:
@@ -33,11 +34,30 @@ class KbqaClient:
         )
 
     async def _post(self, path: str, payload: dict[str, Any]) -> dict:
-        resp = await self._client.post(path, json=payload)
-        if resp.status_code != 200:
-            detail = resp.text[:300]
-            raise RuntimeError(f"kb-qa {path} 请求失败 {resp.status_code}: {detail}")
-        return resp.json()
+        with trace_span(
+            "http.kbqa",
+            kind="http",
+            component="agent_runtime",
+            input={"method": "POST", "path": path, "payload": payload},
+            attrs={"path": path},
+        ) as span:
+            headers = {**self._headers, **trace_headers()}
+            resp = await self._client.post(path, json=payload, headers=headers)
+            if resp.status_code != 200:
+                detail = resp.text[:300]
+                msg = f"kb-qa {path} 请求失败 {resp.status_code}: {detail}"
+                span.fail(msg)
+                span.attrs["status_code"] = resp.status_code
+                raise RuntimeError(msg)
+            data = resp.json()
+            span.attrs["status_code"] = resp.status_code
+            span.output = {
+                "status_code": resp.status_code,
+                "keys": sorted(data.keys()) if isinstance(data, dict) else [],
+                "hits": len(data.get("hits", [])) if isinstance(data, dict) else None,
+                "sources": len(data.get("sources", [])) if isinstance(data, dict) else None,
+            }
+            return data
 
     async def retrieve(self, question: str, top_k: int = 3) -> dict:
         if not question or not question.strip():

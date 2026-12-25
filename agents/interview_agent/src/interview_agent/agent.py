@@ -21,6 +21,8 @@ async def answer(
     resume: str = "",
     job_description: str = "",
     max_steps: int = 6,
+    session_id: str | None = None,
+    user_id: str | None = None,
 ) -> AgentResult:
     mode = "mock" if mode == "mock" else "qa"
     context = {
@@ -48,4 +50,6 @@ async def answer(
         require_citations=(mode == "qa"),
         extra_tools=[make_question_tool(), make_score_tool()],
         max_steps=max_steps,
+        session_id=session_id,
+        user_id=user_id,
     )

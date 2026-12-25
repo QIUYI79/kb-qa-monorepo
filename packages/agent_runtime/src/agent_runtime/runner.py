@@ -11,6 +11,12 @@ from .citations import check_citations, extract_citations
 from .kbqa_client import KbqaClient
 from .llm import make_decide
 from .memory import LongTermMemory, SessionMemory
+from .observability import (
+    get_trace_id,
+    new_trace_id,
+    trace_context,
+    trace_span,
+)
 from .router import route_question
 from .runtime import AgentRuntime, AgentState, Tool, ToolRegistry
 from .tools import make_calc_tool, make_refuse_tool, make_retrieve_tool
@@ -32,6 +38,8 @@ class AgentResult:
     attempts: int = 0
     refused: bool = False
     route: str = "agent"
+    trace_id: str = ""
+    stop_reason: str = ""
 
 
 async def _run_fast_path(client: KbqaClient, question: str,
@@ -51,6 +59,7 @@ async def _run_fast_path(client: KbqaClient, question: str,
                 attempts=1,
                 refused=True,
                 route="fast",
+                stop_reason="no_hits",
             )
         log.warning("fast path 请求失败，回退 Agent 循环: %s", exc)
         return None
@@ -59,15 +68,24 @@ async def _run_fast_path(client: KbqaClient, question: str,
     sources = list(payload.get("sources") or [])
     citations = extract_citations(answer, len(sources))
     bad_citations = check_citations(answer, len(sources))
-    verdict = verify(
-        answer,
-        citations,
-        bad_citations,
-        n_chunks=len(sources),
-        hits=len(sources),
-        strict_rag=strict_rag,
-        require_citations=require_citations,
-    )
+    with trace_span(
+        "verifier.check",
+        kind="verifier",
+        component="agent_runtime",
+        input={"stage": "fast_path", "answer": answer[:1000],
+               "citations": citations, "n_sources": len(sources)},
+    ) as vspan:
+        verdict = verify(
+            answer,
+            citations,
+            bad_citations,
+            n_chunks=len(sources),
+            hits=len(sources),
+            strict_rag=strict_rag,
+            require_citations=require_citations,
+        )
+        vspan.output = {"action": verdict.action, "reason": verdict.reason}
+        vspan.attrs.update(verdict.meta)
     if verdict.action != "accept":
         log.info(
             "fast path verifier action=%s reason=%s，回退 Agent 循环",
@@ -82,10 +100,11 @@ async def _run_fast_path(client: KbqaClient, question: str,
         trace=[{"type": "fast_path", "status": "accepted"}],
         attempts=1,
         route="fast",
+        stop_reason="finished",
     )
 
 
-async def run_rag_agent(
+async def _run_rag_agent(
     question: str,
     token: str,
     *,
@@ -157,15 +176,25 @@ async def run_rag_agent(
             )
             citations = extract_citations(state.answer, len(collected))
             bad_citations = check_citations(state.answer, len(collected))
-            verdict = verify(
-                state.answer,
-                citations,
-                bad_citations,
-                n_chunks=len(collected),
-                hits=len(collected),
-                strict_rag=strict_rag,
-                require_citations=require_citations,
-            )
+            with trace_span(
+                "verifier.check",
+                kind="verifier",
+                component="agent_runtime",
+                input={"stage": "agent", "attempt": attempt + 1,
+                       "answer": state.answer[:1000],
+                       "citations": citations, "n_sources": len(collected)},
+            ) as vspan:
+                verdict = verify(
+                    state.answer,
+                    citations,
+                    bad_citations,
+                    n_chunks=len(collected),
+                    hits=len(collected),
+                    strict_rag=strict_rag,
+                    require_citations=require_citations,
+                )
+                vspan.output = {"action": verdict.action, "reason": verdict.reason}
+                vspan.attrs.update(verdict.meta)
             log.info(
                 "agent verifier attempt=%s action=%s reason=%s",
                 attempt + 1,
@@ -183,6 +212,7 @@ async def run_rag_agent(
                     trace=state.trace,
                     attempts=attempt + 1,
                     route="agent",
+                    stop_reason=state.stop_reason,
                 )
 
             if verdict.action != "retry" or attempt == max_verifier_retry:
@@ -196,6 +226,7 @@ async def run_rag_agent(
                     attempts=attempt + 1,
                     refused=True,
                     route="agent",
+                    stop_reason=state.stop_reason or verdict.action,
                 )
 
             current_question = (
@@ -206,3 +237,85 @@ async def run_rag_agent(
             )
 
     raise AssertionError("unreachable")
+
+
+async def run_rag_agent(
+    question: str,
+    token: str,
+    *,
+    base_url: str | None = None,
+    top_k: int = 3,
+    max_steps: int = 6,
+    max_verifier_retry: int = MAX_VERIFIER_RETRY,
+    context: dict | None = None,
+    history: list[dict[str, str]] | None = None,
+    enable_fast_path: bool = True,
+    strict_rag: bool = True,
+    require_citations: bool = True,
+    extra_tools: list[Tool] | None = None,
+    decide_fn: Callable[..., Awaitable[dict]] | None = None,
+    session_id: str | None = None,
+    session_memory: SessionMemory | None = None,
+    long_term_memory: LongTermMemory | None = None,
+    user_id: str | None = None,
+) -> AgentResult:
+    """Public entry: opens a trace context and records the root agent span."""
+    trace_id = get_trace_id() or new_trace_id()
+    with trace_context(trace_id, session_id=session_id, user_id=user_id):
+        with trace_span(
+            "agent.run",
+            kind="agent",
+            component="agent_runtime",
+            input={
+                "question": question,
+                "top_k": top_k,
+                "mode": (context or {}).get("mode"),
+                "history_len": len(history or []),
+                "has_session_memory": session_memory is not None,
+                "has_long_term_memory": long_term_memory is not None,
+            },
+            attrs={"session_id": session_id, "user_id": user_id},
+        ) as root:
+            try:
+                result = await _run_rag_agent(
+                    question,
+                    token,
+                    base_url=base_url,
+                    top_k=top_k,
+                    max_steps=max_steps,
+                    max_verifier_retry=max_verifier_retry,
+                    context=context,
+                    history=history,
+                    enable_fast_path=enable_fast_path,
+                    strict_rag=strict_rag,
+                    require_citations=require_citations,
+                    extra_tools=extra_tools,
+                    decide_fn=decide_fn,
+                    session_id=session_id,
+                    session_memory=session_memory,
+                    long_term_memory=long_term_memory,
+                    user_id=user_id,
+                )
+            except Exception as exc:
+                root.fail(f"{type(exc).__name__}: {exc}")
+                raise
+            result.trace_id = trace_id
+            root.output = {
+                "answer": result.answer,
+                "citations": result.citations,
+                "bad_citations": result.bad_citations,
+                "sources": result.sources,
+                "route": result.route,
+                "attempts": result.attempts,
+                "refused": result.refused,
+                "stop_reason": result.stop_reason,
+                "trace": result.trace,
+            }
+            root.attrs.update({
+                "route": result.route,
+                "refused": result.refused,
+                "attempts": result.attempts,
+                "stop_reason": result.stop_reason,
+                "n_sources": len(result.sources),
+            })
+            return result

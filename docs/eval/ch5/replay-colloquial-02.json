@@ -1,0 +1,9 @@
+{
+  "original_trace_id": "tr_e0f127341d194375",
+  "replay_trace_id": "tr_9516c7997fbb4c38",
+  "question": "咋保证它不瞎编啊，引用是真的吗",
+  "original_answer": "抱歉，本次问答未能获得可验证的依据。",
+  "replayed_answer": "抱歉，本次问答未能获得可验证的依据。",
+  "same": true,
+  "replay_latency_ms": 4090.5
+}

@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 from app.config import get_env
+from app.core.trace import get_session_id, get_trace_id, get_user_id
 
 log = logging.getLogger(__name__)
 
@@ -37,6 +38,9 @@ def log_llm_call(feature: str, model: str | None, usage: dict | None,
             "latency_ms": round(float(latency_ms), 1),
             "ok": bool(ok),
             "error": error,
+            "trace_id": get_trace_id(),
+            "session_id": get_session_id(),
+            "user_id": get_user_id(),
         }
         path = _log_path()
         path.parent.mkdir(parents=True, exist_ok=True)

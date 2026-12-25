@@ -1,9 +1,19 @@
 """Interview-specific instructions injected through AgentState.context."""
+from .config import get_env
 
 QA_INSTRUCTIONS = (
     "你是一个用于求职面试准备的知识库问答助手。"
     "优先结合用户提供的岗位、简历和 JD 回答；"
     "涉及知识库事实时必须使用检索返回的 [n] 引用，资料不足时明确说明，不要编造。"
+)
+
+# A/B 的 strict 版本：先检索、只用本次检索引用、资料不足只答“资料中未提及”。
+QA_INSTRUCTIONS_STRICT = (
+    "你是一个用于求职面试准备的知识库问答助手。"
+    "回答知识类问题前必须先检索知识库；每个实质结论都必须使用本次检索返回的 [n] 引用，"
+    "编号只能来自本次检索结果。资料不足或问题超出知识库范围时，"
+    "直接回答“资料中未提及”，不要编造，也不要输出无关引用。"
+    "岗位、简历和 JD 只作为背景，不能替代知识库事实依据。"
 )
 
 MOCK_INSTRUCTIONS = (
@@ -18,4 +28,6 @@ MOCK_INSTRUCTIONS = (
 def build_interview_instructions(mode: str) -> str:
     if mode == "mock":
         return MOCK_INSTRUCTIONS
+    if get_env("PROMPT_VARIANT", "baseline") == "strict":
+        return QA_INSTRUCTIONS_STRICT
     return QA_INSTRUCTIONS

@@ -73,6 +73,47 @@ agent 模式 4 次 decide 共 5,130 token，约为 fast 模式 468 的 11 倍；
 过细在本任务集不掉分。最终保留当前 5 工具：参数结构简单到模型能稳定填对，
 比工具数量更重要。
 
+### 端到端评测与可观测性（第五章）
+
+冻结评测集 `evals/datasets/agent_rag_v1.jsonl`：45 题（fact 16 / multi 8 /
+colloquial 8 / refuse 8 / boundary 5），sha256 固化在 `.meta.json`，只加不改。
+一条命令 `python evals/run_eval.py --label baseline` 输出三项核心指标、
+分类别完成率、bad case 归档（7 类失败分类 + 下一步），用 `--baseline` 出
+前后对比表；完整用法和口径见 `evals/README.md`。实测（2026-12-25，
+DeepSeek-V3，本地 kb-qa + interview_agent，每版 45 题单轮）：
+
+| 指标 | baseline | prompt-strict | delta |
+|---|---:|---:|---:|
+| 任务完成率 | 80.0%（36/45） | 77.8%（35/45） | -2.2pp |
+| 平均响应时间 / P95 | 6249 / 12452 ms | 6389 / 20233 ms | +139 / +7781 ms |
+| 平均 token / 题 | 1816.6 | 1586.9 | -12.6% |
+| 平均费用 / 题 | 0.004307 元 | 0.003754 元 | -12.8% |
+| 总费用（45 题） | 0.193802 元 | 0.168918 元 | -0.024884 元 |
+| 拒答准确率 / 误拒率 | 100% / 13.9% | 100% / 16.7% | 0 / +2.8pp |
+| 引用合法率 | 100% | 100% | 0 |
+
+分类别 baseline：multi 8/8、refuse 8/8、boundary 4/5、fact 13/16、
+colloquial 3/8（口语化问法 + 假拒答是主短板）。prompt-strict 把 2 题
+（fact-01、colloquial-05）修通过，但把 3 题（fact-11、fact-13、colloquial-04）
+弄失败，单轮结论是**完成率没提升、token/费用略降**；因为 LLM 单次运行有随机性，
+不把这 2.2pp 当成严格因果，默认仍保留 baseline prompt。
+成本按 feature 拆分（baseline 80 次调用）：`decide` 48 次 0.147000 元，
+`generate` 32 次 0.046802 元——最贵的是每步决策，不是最终生成。
+
+全链路 trace 本地 JSONL（`TRACE_LOG`，默认 `logs/traces.jsonl`），
+`X-Trace-Id` 跨 interview_agent → agent_runtime → kb-qa 透传，串起
+`http.request → agent.chat → agent.run → http.kbqa → kb.retrieve →
+llm.generate → llm.call → verifier.check`；单字段超 `TRACE_MAX_CHARS`
+截断，`TRACE_ENABLED=0` 可关。`evals/trace_cli.py list/show/html/replay`
+可看文本/HTML waterfall 并回放：实测回放 `colloquial-02` 原 trace
+`tr_e0f127341d194375`（strict 服务）回答一致（4090.5ms）；按 LLM span
+重放同一条 `llm.call` 时模型从 finish 变成再调 retrieve，如实说明
+LLM 单步重放不保证字面一致，需要逐 span 对比。
+快照证据在 `docs/eval/ch5/`（baseline/strict 报告、cost report、compare、
+bad cases、3 个 trace HTML、replay JSON）。局限：未接 Langfuse/LangSmith
+（无 key、Docker daemon 未启动），用自研本地 trace + HTML 替代；成本按
+公开价表估算，不含 embedding/rerank；评测集为自建小样本，单轮未重复取均值。
+
 ## 设计取舍
 
 - **自研 agent_runtime 而非 LangGraph**：工具注册、decide–act 循环、verifier 都在自己手里，
@@ -205,6 +246,12 @@ kb-qa-monorepo/
 │       └── src/interview_agent/
 ├── tests/
 │   └── contract/
+├── evals/
+│   ├── datasets/agent_rag_v1.jsonl
+│   ├── rubric.py
+│   ├── run_eval.py
+│   ├── trace_cli.py
+│   └── trace_view.py
 ├── deploy/
 │   └── docker-compose.yml
 ├── scripts/
@@ -309,8 +356,8 @@ kb-qa-monorepo/
 ## 测试
 
 ```powershell
-# 公共运行时 + 业务 Agent
-python -m pytest packages/agent_runtime/tests agents/interview_agent/tests
+# 公共运行时 + 业务 Agent + 评测工具
+python -m pytest packages/agent_runtime/tests agents/interview_agent/tests evals/tests
 
 # kb-qa 单元测试
 Push-Location services/kb-qa

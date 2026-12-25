@@ -22,6 +22,12 @@ import httpx
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from .config import get_api_key, get_env
+from .observability import (
+    get_session_id,
+    get_trace_id,
+    get_user_id,
+    trace_span,
+)
 
 log = logging.getLogger(__name__)
 
@@ -151,6 +157,9 @@ def log_llm_call(feature: str, model: str | None, usage: dict | None,
             "latency_ms": round(float(latency_ms), 1),
             "ok": bool(ok),
             "error": error,
+            "trace_id": get_trace_id(),
+            "session_id": get_session_id(),
+            "user_id": get_user_id(),
         }
         path = _log_path()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -251,27 +260,56 @@ class ChatClient:
                 payload["max_tokens"] = int(max_tokens)
             except ValueError:
                 log.warning("LLM_MAX_TOKENS=%r 不是整数，已忽略", max_tokens)
-        t0 = time.perf_counter()
-        try:
-            resp = self._post(payload)
-            latency_ms = (time.perf_counter() - t0) * 1000
-            data = resp.json()
-            choice = data["choices"][0]
-            result = ChatResult(
-                content=choice["message"]["content"],
-                usage=data.get("usage"),
-                finish_reason=choice.get("finish_reason"),
-                latency_ms=round(latency_ms, 1),
-                model=self._model,
-            )
-        except Exception as exc:
-            latency_ms = (time.perf_counter() - t0) * 1000
-            log_llm_call(self._feature, self._model, None, latency_ms,
-                         ok=False, error=type(exc).__name__)
-            raise
-        log_llm_call(self._feature, self._model, result.usage,
-                     result.latency_ms, ok=True)
-        return result
+        span_input = {
+            "feature": self._feature,
+            "model": self._model,
+            "temperature": payload.get("temperature"),
+            "messages": messages,
+        }
+        with trace_span(
+            "llm.call",
+            kind="llm",
+            component="agent_runtime",
+            input=span_input,
+            attrs={"feature": self._feature, "model": self._model},
+        ) as span:
+            t0 = time.perf_counter()
+            try:
+                resp = self._post(payload)
+                latency_ms = (time.perf_counter() - t0) * 1000
+                data = resp.json()
+                choice = data["choices"][0]
+                result = ChatResult(
+                    content=choice["message"]["content"],
+                    usage=data.get("usage"),
+                    finish_reason=choice.get("finish_reason"),
+                    latency_ms=round(latency_ms, 1),
+                    model=self._model,
+                )
+            except Exception as exc:
+                latency_ms = (time.perf_counter() - t0) * 1000
+                log_llm_call(self._feature, self._model, None, latency_ms,
+                             ok=False, error=type(exc).__name__)
+                span.fail(f"{type(exc).__name__}: {exc}")
+                span.attrs.update({"ok": False, "latency_ms": round(latency_ms, 1)})
+                raise
+            log_llm_call(self._feature, self._model, result.usage,
+                         result.latency_ms, ok=True)
+            usage = result.usage or {}
+            span.output = {
+                "content": result.content,
+                "finish_reason": result.finish_reason,
+                "latency_ms": result.latency_ms,
+            }
+            span.attrs.update({
+                "ok": True,
+                "latency_ms": result.latency_ms,
+                "finish_reason": result.finish_reason,
+                "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+                "completion_tokens": int(usage.get("completion_tokens") or 0),
+                "total_tokens": int(usage.get("total_tokens") or 0),
+            })
+            return result
 
     def chat(self, messages: list[dict], **extra) -> str:
         return self.chat_result(messages, **extra).content

@@ -18,7 +18,7 @@ if ($Python -match '[\\/]' -and -not ([System.IO.Path]::IsPathRooted($Python))) 
 
 Push-Location $root
 try {
-    & $Python -m pytest packages/agent_runtime/tests agents/interview_agent/tests -q
+    & $Python -m pytest packages/agent_runtime/tests agents/interview_agent/tests evals/tests -q
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Push-Location (Join-Path $root "services/kb-qa")

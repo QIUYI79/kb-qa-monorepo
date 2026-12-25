@@ -1,0 +1,35 @@
+{
+  "baseline_path": "evals\\runs\\baseline\\metrics.json",
+  "label": "prompt-strict",
+  "metric_deltas": {
+    "completion_rate": -2.2,
+    "refusal_accuracy": 0.0,
+    "false_refusal_rate": 2.8,
+    "citation_valid_rate": 0.0,
+    "keyword_coverage_avg": -0.019,
+    "latency_avg_ms": 139.4,
+    "latency_p95_ms": 7780.9,
+    "avg_tokens_per_task": -229.7,
+    "avg_cost_per_task": -0.000553,
+    "llm_calls": -9
+  },
+  "fixed": [
+    "fact-01",
+    "colloquial-05"
+  ],
+  "broken": [
+    "fact-11",
+    "fact-13",
+    "colloquial-04"
+  ],
+  "still_fail": [
+    "fact-02",
+    "fact-16",
+    "colloquial-01",
+    "colloquial-02",
+    "colloquial-07",
+    "colloquial-08",
+    "boundary-01"
+  ],
+  "still_pass": 33
+}

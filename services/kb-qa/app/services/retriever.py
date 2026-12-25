@@ -10,6 +10,7 @@
 """
 import os
 
+from app.core.trace import trace_span
 from app.core.vector_store import VectorStore
 from app.services.bm25 import BM25Index, rrf_fuse
 from app.services.decompose import decompose, enabled as decompose_enabled
@@ -79,26 +80,44 @@ def retrieve(question: str, tenant_id: str, embedder: Embedder,
              filters: dict | None = None, llm=None) -> list[dict]:
     if not question or not question.strip():
         raise ValueError("question 不能为空")
-    rerank_on = rerank_enabled()
-    recall_k = max(top_k, 10) if (rerank_on or hybrid_enabled()) else top_k
+    with trace_span(
+        "kb.retrieve",
+        kind="retrieval",
+        component="kb-qa",
+        input={"question": question, "top_k": top_k,
+               "filters": filters, "tenant_id": str(tenant_id)},
+        attrs={"top_k": top_k},
+    ) as span:
+        rerank_on = rerank_enabled()
+        recall_k = max(top_k, 10) if (rerank_on or hybrid_enabled()) else top_k
 
-    queries = [question]
-    if rewrite_enabled():
-        rewritten = rewrite(question, llm=llm)
-        if rewritten and rewritten != question:
-            queries.append(rewritten)
-    if hyde_enabled():
-        hypothetical = hyde(question, llm=llm)
-        if hypothetical:
-            queries.append(hypothetical)
-    if decompose_enabled():
-        for sub in decompose(question, llm=llm):
-            if sub and sub not in queries:
-                queries.append(sub)
+        queries = [question]
+        if rewrite_enabled():
+            rewritten = rewrite(question, llm=llm)
+            if rewritten and rewritten != question:
+                queries.append(rewritten)
+        if hyde_enabled():
+            hypothetical = hyde(question, llm=llm)
+            if hypothetical:
+                queries.append(hypothetical)
+        if decompose_enabled():
+            for sub in decompose(question, llm=llm):
+                if sub and sub not in queries:
+                    queries.append(sub)
 
-    hits = _vector_hits(queries, tenant_id, embedder, store, recall_k, filters)
-    if hybrid_enabled():
-        hits = _hybrid_hits(question, tenant_id, store, hits, recall_k, filters)
-    if rerank_on:
-        return rerank(question, hits, top_k=top_k)
-    return hits[:top_k]
+        hits = _vector_hits(queries, tenant_id, embedder, store, recall_k, filters)
+        if hybrid_enabled():
+            hits = _hybrid_hits(question, tenant_id, store, hits, recall_k, filters)
+        if rerank_on:
+            out = rerank(question, hits, top_k=top_k)
+        else:
+            out = hits[:top_k]
+        span.output = {
+            "hits": len(out),
+            "chunk_ids": [h.get("chunk_id") for h in out[:10]],
+            "top_score": out[0].get("score") if out else None,
+            "queries": queries,
+        }
+        span.attrs.update({"hits": len(out), "queries": len(queries),
+                           "rerank": bool(rerank_on), "hybrid": bool(hybrid_enabled())})
+        return out
