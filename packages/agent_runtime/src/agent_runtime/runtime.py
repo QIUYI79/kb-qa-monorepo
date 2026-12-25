@@ -137,6 +137,40 @@ class ToolRegistry:
                 span.attrs["exception_type"] = type(exc).__name__
                 return _fail(msg, category)
 
+    async def call_many(self, calls: list[tuple[str, dict]],
+                        timeout: float | None = None) -> list[str]:
+        """并发执行多个**互相独立**的工具调用，返回顺序与输入一致。
+
+        有数据依赖的步骤必须继续串行；单个工具失败/超时只回填自己的
+        ERROR 字符串，不会取消同批其他工具。每次 call 仍走同一套
+        校验、超时和脱敏逻辑。
+        """
+        if not calls:
+            return []
+        with trace_span(
+            "tool.batch",
+            kind="tool",
+            component="agent_runtime",
+            input={"calls": [{"tool": name, "args": args}
+                             for name, args in calls]},
+            attrs={"n_calls": len(calls)},
+        ) as span:
+            results = await asyncio.gather(*(
+                self.call(name, args, timeout=timeout)
+                for name, args in calls
+            ))
+            ok_flags = [not str(r).startswith("ERROR:") for r in results]
+            span.output = {
+                "ok": ok_flags,
+                "results": [str(r)[:200] for r in results],
+            }
+            span.attrs.update({
+                "ok": all(ok_flags),
+                "ok_count": sum(ok_flags),
+                "error_count": len(ok_flags) - sum(ok_flags),
+            })
+            return list(results)
+
 
 @dataclass
 class AgentState:

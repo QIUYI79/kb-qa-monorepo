@@ -388,6 +388,14 @@ class ChatClient:
     def chat(self, messages: list[dict], **extra) -> str:
         return self.chat_result(messages, **extra).content
 
+    async def chat_result_async(self, messages: list[dict], **extra) -> ChatResult:
+        """异步入口：把同步 httpx 调用放进线程池，避免阻塞事件循环。"""
+        return await asyncio.to_thread(self.chat_result, messages, **extra)
+
+    async def chat_async(self, messages: list[dict], **extra) -> str:
+        result = await self.chat_result_async(messages, **extra)
+        return result.content
+
     def stream_chat(self, messages: list[dict], **extra) -> Iterator[str]:
         """真流式：逐段 yield delta.content（OpenAI 兼容的 SSE 格式）。"""
         payload: dict[str, Any] = {
@@ -548,14 +556,20 @@ def make_decide(client: ChatClient | None = None,
     if max_retry is None:
         retry_limit = max(0, _env_int("LLM_DECIDE_MAX_RETRY", retry_limit))
 
-    def _call(messages: list[dict]) -> ChatResult:
+    async def _call_async(messages: list[dict]) -> ChatResult:
         extra: dict[str, Any] = {"temperature": 0.0}
         if json_mode:
             extra["response_format"] = {"type": "json_object"}
-        if hasattr(chat_client, "chat_result"):
-            return chat_client.chat_result(messages, **extra)
-        # 兼容只实现了 chat() 的假客户端（老测试）
-        return ChatResult(content=chat_client.chat(messages, **extra))
+        if hasattr(chat_client, "chat_result_async"):
+            return await chat_client.chat_result_async(messages, **extra)
+
+        def _sync_call() -> ChatResult:
+            if hasattr(chat_client, "chat_result"):
+                return chat_client.chat_result(messages, **extra)
+            # 兼容只实现了 chat() 的假客户端（老测试）
+            return ChatResult(content=chat_client.chat(messages, **extra))
+
+        return await asyncio.to_thread(_sync_call)
 
     async def _decide(goal: str, tools: str, trace: list[dict],
                       history: list[dict] | None = None,
@@ -601,7 +615,7 @@ def make_decide(client: ChatClient | None = None,
                     ),
                 })
             try:
-                result = await asyncio.to_thread(_call, messages)
+                result = await _call_async(messages)
             except Exception as exc:
                 saw_exception = True
                 log.warning("decide 第 %s 次调用失败（%s）: %s",
