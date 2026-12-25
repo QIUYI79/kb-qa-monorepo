@@ -5,6 +5,35 @@ from fastapi.testclient import TestClient
 
 from agent_runtime import AgentResult
 from interview_agent import server
+from interview_agent.sessions import DEFAULT_KEY_PREFIX, SessionMemoryStore
+
+
+class _DictRedis:
+    def __init__(self):
+        self.data = {}
+        self.expires = {}
+
+    def set(self, key, value, ex=None):
+        self.data[key] = value
+        self.expires[key] = ex
+        return True
+
+    def get(self, key):
+        return self.data.get(key)
+
+    def expire(self, key, seconds):
+        self.expires[key] = seconds
+        return key in self.data
+
+    def delete(self, *keys):
+        for key in keys:
+            self.data.pop(key, None)
+            self.expires.pop(key, None)
+        return len(keys)
+
+    def scan_iter(self, match=None):
+        prefix = (match or "").rstrip("*")
+        return iter([key for key in list(self.data) if key.startswith(prefix)])
 
 
 def _parse_sse(text: str):
@@ -174,6 +203,95 @@ def test_agent_chat_reuses_server_session_memory(monkeypatch):
     assert other.status_code == 200
     assert captured[2]["history"] == []
     assert memories[2] is not memories[0]
+
+
+def test_agent_chat_persists_session_across_store_restart(monkeypatch):
+    histories = []
+
+    async def fake_answer(question, token, **kwargs):
+        memory = kwargs["session_memory"]
+        histories.append([m["content"] for m in memory.messages])
+        memory.append("user", question)
+        memory.append("assistant", f"回答:{question}")
+        return AgentResult(
+            answer=f"回答:{question}",
+            citations=[],
+            bad_citations=[],
+            sources=[],
+            trace=[],
+            attempts=1,
+            refused=False,
+            route="agent",
+        )
+
+    monkeypatch.setattr(server, "answer", fake_answer)
+    fake = _DictRedis()
+    monkeypatch.setattr(server, "_sessions", SessionMemoryStore(redis_client=fake))
+    client = TestClient(server.app)
+
+    first = client.post(
+        "/agent/chat",
+        json={"question": "第一轮", "jwt_token": "jwt-token"},
+    )
+    assert first.status_code == 200, first.text
+    sid = first.json()["session_id"]
+    assert fake.expires[f"{DEFAULT_KEY_PREFIX}{sid}"] == 1800
+
+    # 模拟进程重启：换一个新 store 实例，但连同一个 Redis
+    monkeypatch.setattr(server, "_sessions", SessionMemoryStore(redis_client=fake))
+    second = client.post(
+        "/agent/chat",
+        json={"question": "第二轮", "jwt_token": "jwt-token", "session_id": sid},
+    )
+    assert second.status_code == 200, second.text
+    assert histories == [[], ["第一轮", "回答:第一轮"]]
+
+
+def test_agent_chat_stream_persists_session_memory(monkeypatch):
+    class SpyStore:
+        def __init__(self):
+            self.inner = SessionMemoryStore()
+            self.saved = []
+
+        def get_or_create(self, session_id, seed_messages=None):
+            return self.inner.get_or_create(session_id, seed_messages=seed_messages)
+
+        def save(self, session_id, memory):
+            self.saved.append((session_id, [m["content"] for m in memory.messages]))
+            self.inner.save(session_id, memory)
+
+        def clear(self, session_id=None):
+            self.inner.clear(session_id)
+
+    spy = SpyStore()
+    monkeypatch.setattr(server, "_sessions", spy)
+
+    async def fake_answer(question, token, **kwargs):
+        kwargs["session_memory"].append("user", question)
+        kwargs["session_memory"].append("assistant", f"回答:{question}")
+        return AgentResult(
+            answer=f"回答:{question}",
+            citations=[],
+            bad_citations=[],
+            sources=[],
+            trace=[],
+            attempts=1,
+            refused=False,
+            route="agent",
+        )
+
+    monkeypatch.setattr(server, "answer", fake_answer)
+    client = TestClient(server.app)
+    response = client.post(
+        "/agent/chat/stream",
+        json={
+            "question": "第一轮",
+            "jwt_token": "jwt-token",
+            "session_id": "sess_stream_save",
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert spy.saved == [("sess_stream_save", ["第一轮", "回答:第一轮"])]
 
 
 def test_agent_chat_stream_pushes_events_in_order(monkeypatch):

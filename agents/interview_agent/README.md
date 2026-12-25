@@ -6,7 +6,7 @@
 
 - `qa` 知识问答：走 kb-qa `/api/v1/rag/answer` 快路径（简单问题）或 Agent 工具循环（复杂/多轮问题），保留引用校验和 verifier retry。
 - `mock` 模拟面试：注入「模拟面试官」指令，结合岗位 / 简历 / JD 一次问一题；可调用内置工具 `pick_question` 抽题、`score_answer` 做关键要点评分。
-- 多轮对话：接收标准 `history`（`[{"role":"user","content":"..."}, ...]`），由 `agent_runtime` 注入决策 Prompt。
+- 多轮对话：服务端按 `session_id` 维护 `SessionMemory`，首次用请求 `history` 初始化，后续由服务端注入决策 Prompt；配置 `SESSION_REDIS_URL` 时存 Redis（TTL 默认 1800 秒），Redis 不可用回退进程内 LRU。
 - 内置 12 道面试题（AI Agent / Python 后端 / 软件测试 / 通用行为面），带评分关键要点。
 
 ## 启动方式
@@ -66,8 +66,16 @@ python -m interview_agent "请开始模拟面试" --mode mock --role ai_agent --
   "attempts": 1,
   "refused": false,
   "route": "agent",
-  "trace": []
+  "trace": [],
+  "session_id": "sess_..."
 }
 ```
 
-当前会话历史由前端页面维护并随请求传入，刷新页面会清空；后续可以在服务层增加 `session_id` 持久化会话。
+## 会话记忆存储
+
+- 默认：进程内 `OrderedDict` + LRU，单实例/测试使用；重启丢失。
+- 启用 Redis：设置环境变量 `SESSION_REDIS_URL=redis://127.0.0.1:6379/0`（Compose 中指向 `redis:6379/0`），key 前缀 `interview_agent:session:`。
+- `SESSION_TTL_SECONDS` 默认 `1800`，读取/保存会续期；`SESSION_MAX_ITEMS` 默认 `256`，控制进程内 LRU/回退容量。
+- `POST /agent/chat` 与 `POST /agent/chat/stream` 回答结束后显式调用 `SessionMemoryStore.save()`；响应回传 `session_id`，前端存 `sessionStorage`，清空对话会开启新 session。
+- Redis 读写异常时记录 warning 并回退进程内 LRU，不阻断聊天；回退期间的会话只在本进程，Redis 恢复后不会自动回填。
+- 边界：同 session 并发写没有分布式锁/版本号，按最后写入覆盖；`LongTermMemory` 仍未接入 HTTP 服务。
