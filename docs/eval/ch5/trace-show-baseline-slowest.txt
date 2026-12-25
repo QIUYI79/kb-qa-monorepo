@@ -1,0 +1,24 @@
+﻿trace_id=tr_3009901e534a40fe | spans=21 | total=20699.1ms | errors=0 | llm_calls=7 | tokens=8380 | tools=6
+最慢 span：http.request (interview_agent) 20699.15ms
+----------------------------------------------------------------------------------------------------
++    0.0ms   20688.9ms  OK   [agent_runtime/agent] agent.run  session=eval-baseline-refuse-08 user=eval_user
++    0.0ms   20693.5ms  OK   [interview_agent/http] agent.chat  session=eval-baseline-refuse-08 user=eval_user
++    0.0ms   20699.2ms  OK   [interview_agent/http] http.request  session=eval-baseline-refuse-08 user=eval_user
++  115.0ms    1736.8ms  OK   [agent_runtime/http] http.kbqa  session=eval-baseline-refuse-08 user=eval_user
++  119.0ms    1723.6ms  OK   [kb-qa/http] http.request  session=eval-baseline-refuse-08 user=eval_user
++  121.0ms     113.7ms  OK   [kb-qa/retrieval] kb.retrieve  session=eval-baseline-refuse-08 user=eval_user
++  347.0ms    1487.8ms  OK   [kb-qa/llm] llm.generate  session=eval-baseline-refuse-08 user=eval_user
++ 1859.0ms       0.1ms  OK   [agent_runtime/verifier] verifier.check  session=eval-baseline-refuse-08 user=eval_user
++ 1991.0ms    3338.8ms  OK   [agent_runtime/llm] llm.call  session=eval-baseline-refuse-08 user=eval_user
++ 5336.0ms       0.1ms  OK   [agent_runtime/tool] tool.refuse  session=eval-baseline-refuse-08 user=eval_user
++ 5343.0ms    2640.4ms  OK   [agent_runtime/llm] llm.call  session=eval-baseline-refuse-08 user=eval_user
++ 7991.0ms       0.1ms  OK   [agent_runtime/tool] tool.refuse  session=eval-baseline-refuse-08 user=eval_user
++ 7999.0ms    2457.5ms  OK   [agent_runtime/llm] llm.call  session=eval-baseline-refuse-08 user=eval_user
++10464.0ms       0.1ms  OK   [agent_runtime/tool] tool.refuse  session=eval-baseline-refuse-08 user=eval_user
++10470.0ms    3391.3ms  OK   [agent_runtime/llm] llm.call  session=eval-baseline-refuse-08 user=eval_user
++13870.0ms       0.1ms  OK   [agent_runtime/tool] tool.refuse  session=eval-baseline-refuse-08 user=eval_user
++13879.0ms    3307.4ms  OK   [agent_runtime/llm] llm.call  session=eval-baseline-refuse-08 user=eval_user
++17192.0ms       0.1ms  OK   [agent_runtime/tool] tool.refuse  session=eval-baseline-refuse-08 user=eval_user
++17196.0ms    3477.7ms  OK   [agent_runtime/llm] llm.call  session=eval-baseline-refuse-08 user=eval_user
++20679.0ms       0.1ms  OK   [agent_runtime/tool] tool.refuse  session=eval-baseline-refuse-08 user=eval_user
++20684.0ms       0.0ms  OK   [agent_runtime/verifier] verifier.check  session=eval-baseline-refuse-08 user=eval_user
