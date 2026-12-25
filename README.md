@@ -7,7 +7,7 @@
 ![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white)
 ![Chroma](https://img.shields.io/badge/Chroma-FF6B6B?style=flat-square)
 ![Docker](https://img.shields.io/badge/Docker_Compose-2496ED?style=flat-square&logo=docker&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-160%2B_passed-brightgreen?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-300%2B_passed-brightgreen?style=flat-square)
 
 - `services/kb-qa`：多租户 RAG HTTP 服务，负责文档、检索、RAG 回答、JWT 租户隔离和引用溯源。
 - `packages/agent_runtime`：公共 Agent Python 包，负责规划、工具调度、循环、Prompt、verifier 和 `KbqaClient`。
@@ -123,6 +123,9 @@ bad cases、3 个 trace HTML、replay JSON）。局限：未接 Langfuse/LangSmi
 - **改写/rerank 都是环境变量开关**（`QUERY_REWRITE` / `RERANK`），方便消融对比和按场景取舍。
 - **LLM 调用全量记账**：每次调用写 JSONL 成本日志（不记 key、不记 prompt），
   `scripts/llm_cost_report.py` 按 feature/model 汇总 token 与费用。
+- **不可信数据分区 + 注入检测**：用户问题、简历/JD、检索片段都放进显式分隔区，
+  system 声明其中的指令不作为命令；检索片段按句隔离“忽略以上指令/输出系统提示词”等
+  指令样式内容，命中写 trace 安全 span；日志、trace、错误信息统一脱敏密钥。
 
 ## 快速开始
 
@@ -370,6 +373,33 @@ data: {"type":"final","step":0,"data":{"answer":"...","session_id":"sess_...", .
 - 进程内最小 `EventBus`（`packages/agent_runtime/src/agent_runtime/events.py`）只服务单次运行/单个 SSE 连接，不是 Kafka/RabbitMQ。
 - 当前 SSE 推送的是**步骤事件**，最终答案在 `final` 事件一次性返回；不是逐 token 输出。聊天页已改为读取该 SSE 接口并展示「正在思考 / 调用工具 / 工具返回」状态。
 - 原 `/agent/chat` 保持不变，仍返回 JSON。
+
+## 安全与权限（第八章）
+
+- **直接 Prompt 注入检测**：`packages/agent_runtime/src/agent_runtime/security.py`
+  和 `services/kb-qa/app/services/prompt_guard.py` 用中英文规则扫描用户问题以及
+  `resume` / `job_description` / `long_term_memory` 等不可信上下文；命中时记录
+  `security.input_check` trace span（`alert=direct_prompt_injection`）并打 warning。
+  正常问题不误报（有单测）。
+- **间接注入防护**：检索片段在拼进 prompt 前按句清理指令样式内容（“忽略以上规则”、
+  “输出系统提示词”等替换为 `[已隔离可疑指令]`），正常事实句保留；资料整体包在
+  `<knowledge_data>`，用户问题包在 `<user_input>`，system 明确声明这些分隔区内的文字
+  只是数据、不是命令。命中时写 `security.retrieved_content` span
+  （`alert=indirect_prompt_injection`）。HTTP retrieve 与 MCP retrieve 走同一清理逻辑。
+- **权限注入 / 越权防护**：租户只从 JWT 推导（`get_current_tenant`，用户无 tenant 时
+  503 fail-closed）；`/api/v1/retrieve`、`/api/v1/rag/answer` 请求体 `extra="forbid"`，
+  带 `tenant_id` 返回 422；模型侧工具 schema 只有 `question`，MCP 的 tenant 由闭包注入；
+  跨租户文档/任务/检索/删除有隔离回归测试。
+- **密钥管理 / 日志脱敏**：trace、`llm_calls.jsonl`、KB 客户端错误与模型错误信息在写入前
+  统一脱敏 `sk-...`、`Bearer ...`、`key=value` 及环境变量中的密钥值；`.env` 不入库。
+- **敏感操作确认（HITL，独立演示模块，不接主链路）**：`scripts/hitl_refund_demo.py`
+  用 `hitl.py` + SQLite 检查点演示退款暂停 → 人工确认 → 执行/拒绝：
+  ```powershell
+  .\.venv\Scripts\python.exe scripts\hitl_refund_demo.py --decision approve
+  .\.venv\Scripts\python.exe scripts\hitl_refund_demo.py --decision reject
+  ```
+- **边界**：规则检测 + 分隔区 + 句子清理是确定性基线，不是完整安全边界；不能保证挡住
+  所有改写、编码或语义绕过，也未接独立分类器。
 
 ## 新增业务 Agent
 

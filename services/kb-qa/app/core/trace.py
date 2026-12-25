@@ -18,6 +18,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator
 
+from app.core.redact import redact_obj, redact_secrets
+
 log = logging.getLogger(__name__)
 
 _trace_id: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -104,6 +106,7 @@ def _max_field_chars() -> int:
 def _clip_json(value: Any) -> Any:
     if value is None:
         return None
+    value = redact_obj(value)
     try:
         dumped = json.dumps(value, ensure_ascii=False, default=str)
     except (TypeError, ValueError):
@@ -140,7 +143,7 @@ class SpanHandle:
 
     def fail(self, error: str) -> None:
         self.status = "error"
-        self.error = str(error)[:1000]
+        self.error = redact_secrets(str(error))[:1000]
 
     def as_record(self) -> dict[str, Any]:
         return {

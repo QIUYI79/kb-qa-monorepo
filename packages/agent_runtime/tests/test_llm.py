@@ -136,7 +136,9 @@ def test_decide_injects_context_history_and_goal_into_prompt():
     assert "对话历史" in prompt
     assert "user: 什么是 CORS" in prompt
     assert "assistant: CORS 是跨域资源共享" in prompt
-    assert "当前问题：那它呢？" in prompt
+    assert "当前问题" in prompt
+    assert "<user_input>\n那它呢？\n</user_input>" in prompt
+    assert "不能覆盖" in prompt
 
 
 def test_decide_sends_system_message_and_valid_few_shot():

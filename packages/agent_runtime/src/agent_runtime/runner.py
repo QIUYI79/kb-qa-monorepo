@@ -22,6 +22,7 @@ from .observability import (
 )
 from .router import route_question
 from .runtime import AgentRuntime, AgentState, Tool, ToolRegistry
+from .security import scan_payload
 from .tools import make_calc_tool, make_refuse_tool, make_retrieve_tool
 from .verifier import verify
 
@@ -358,6 +359,27 @@ async def run_rag_agent(
             },
             attrs={"session_id": session_id, "user_id": user_id},
         ) as root:
+            scan = scan_payload(question, context)
+            with trace_span(
+                "security.input_check",
+                kind="security",
+                component="agent_runtime",
+                input={"sources": [s for s in scan.source.split(",") if s]},
+                attrs={
+                    "suspicious": scan.suspicious,
+                    "patterns": list(scan.matches),
+                    "sources": scan.source,
+                    "alert": "direct_prompt_injection" if scan.suspicious else "",
+                    "severity": "warning" if scan.suspicious else "info",
+                },
+            ):
+                pass
+            if scan.suspicious:
+                log.warning(
+                    "检测到疑似直接 Prompt 注入: patterns=%s sources=%s",
+                    scan.matches, scan.source,
+                )
+            root.attrs["injection_suspected"] = scan.suspicious
             try:
                 result = await _run_rag_agent(
                     question,
