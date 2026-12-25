@@ -532,7 +532,7 @@ def make_decide(client: ChatClient | None = None,
         return {
             "thought": "决策解析失败，兜底拒答",
             "action": "finish",
-            "answer": "资料中没有提及",
+            "answer": "资料中没有提及。请补充相关资料或换一种问法后重试。",
         }
 
     return _decide

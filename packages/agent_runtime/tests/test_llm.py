@@ -195,7 +195,8 @@ def test_decide_falls_back_to_refusal_after_retries():
     result = _run(decide)
 
     assert result["action"] == "finish"
-    assert result["answer"] == "资料中没有提及"
+    assert result["answer"].startswith("资料中没有提及")
+    assert "换一种问法" in result["answer"]
 
 
 def test_decide_treats_finish_reason_length_as_parse_failure():

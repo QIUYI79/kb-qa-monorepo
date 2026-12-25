@@ -272,6 +272,42 @@
   try { sessionId = sessionStorage.getItem("interview_session_id") || ""; } catch (e) { sessionId = ""; }
   let loading = false;
 
+  function friendlyError(message) {
+    const text = String(message || "未知错误");
+    if (/\b401\b/.test(text) || /unauthorized/i.test(text)) {
+      return "登录凭证无效或已过期（401）：请重新调用 /api/auth/login 获取 JWT，填入左侧后重试。";
+    }
+    if (/\b403\b/.test(text) || /forbidden/i.test(text)) {
+      return "没有权限访问该资源（403）：请确认 JWT 所属租户是否正确，或重新登录。";
+    }
+    if (/\b422\b/.test(text)) {
+      return "请求参数有误（422）：" + text + "。请检查问题是否为空、是否全是标点或超出长度限制。";
+    }
+    if (/\b5\d\d\b/.test(text)) {
+      return "服务暂时不可用（" + text + "）：请稍后重试；若持续失败，请检查 kb-qa(8000) 与 Agent(8001) 服务日志。";
+    }
+    if (/Failed to fetch|NetworkError|Load failed/i.test(text)) {
+      return "无法连接服务：请确认 kb-qa(8000) 与 Agent(8001) 已启动，并检查本机网络后重试。";
+    }
+    return text + "。你可以重试一次、换一种问法，或补充相关资料。";
+  }
+
+  function httpErrorMessage(status, detail) {
+    if (status === 401) {
+      return "登录凭证无效或已过期（401）：请重新调用 /api/auth/login 获取 JWT，填入左侧后重试。";
+    }
+    if (status === 403) {
+      return "没有权限访问该资源（403）：请确认 JWT 所属租户是否正确，或重新登录。";
+    }
+    if (status === 422) {
+      return "请求参数有误（422）：" + detail + "。请检查问题是否为空、是否全是标点或超出长度限制。";
+    }
+    if (status >= 500) {
+      return "服务暂时不可用（HTTP " + status + "）：请稍后重试；若持续失败，请检查 kb-qa(8000) 与 Agent(8001) 服务日志。";
+    }
+    return "请求失败（HTTP " + status + "）：" + detail + "。请检查输入后重试。";
+  }
+
   async function readSSE(resp, onEvent) {
     const reader = resp.body.getReader();
     const decoder = new TextDecoder("utf-8");
@@ -321,9 +357,12 @@
       const cites = (data.citations || []).length
         ? data.citations.map(n => "[" + n + "]").join(" ")
         : "无引用";
-      const route = data.route === "fast" ? "fast path" : "agent loop";
+      const route = data.route === "fast"
+        ? "fast path"
+        : (data.route === "clarify" ? "澄清追问" : "agent loop");
       meta.textContent = "引用：" + cites + " · 来源 " + (data.sources || []).length + " 条 · 路由：" + route +
-        " · 尝试 " + data.attempts + " 次" + (data.refused ? " · 已拒答" : "");
+        " · 尝试 " + data.attempts + " 次" + (data.refused ? " · 已拒答" : "") +
+        (data.needs_clarification ? " · 需补充信息" : "");
 
       if ((data.sources || []).length) {
         const sourceDetails = document.createElement("details");
@@ -407,7 +446,7 @@
           const errorBody = await resp.json();
           if (errorBody.detail) detail = JSON.stringify(errorBody.detail);
         } catch (e) {}
-        throw new Error(detail);
+        throw new Error(httpErrorMessage(resp.status, detail));
       }
       if (!resp.body) throw new Error("当前浏览器不支持流式响应");
 
@@ -418,7 +457,7 @@
         if (name === "thinking") {
           loadingRow.textContent = data.stage === "fast_path"
             ? "正在快速检索知识库…"
-            : "Agent 正在思考…";
+            : (data.stage === "clarify" ? "正在确认还缺哪些信息…" : "Agent 正在思考…");
         } else if (name === "tool_call") {
           loadingRow.textContent = "正在调用工具：" + (data.tool || "未知工具") + "…";
         } else if (name === "tool_result") {
@@ -426,13 +465,13 @@
             ? "工具返回，继续整理答案…"
             : "工具调用失败，Agent 正在尝试兜底…";
         } else if (name === "error") {
-          streamError = data.message || "未知错误";
+          streamError = friendlyError(data.message || "未知错误");
           loadingRow.textContent = "出错：" + streamError;
         } else if (name === "final") {
           finalData = data;
         }
       });
-      if (!finalData) throw new Error(streamError || "流式响应未返回最终结果");
+      if (!finalData) throw new Error(streamError || "流式响应未返回最终结果，请稍后重试。");
       if (finalData.session_id) {
         sessionId = finalData.session_id;
         try { sessionStorage.setItem("interview_session_id", sessionId); } catch (e) {}
@@ -443,7 +482,7 @@
       ]);
       addMessage("assistant", finalData.answer || "（空回答）", finalData);
     } catch (err) {
-      addMessage("assistant", "请求失败：" + err.message + "\n请确认 kb-qa(8000) 与 Agent 服务(8001) 都已启动，JWT 未过期。", null, "error");
+      addMessage("assistant", "请求失败：" + friendlyError(err.message), null, "error");
     } finally {
       loadingRow.remove();
       loading = false;

@@ -158,7 +158,7 @@ class AgentRuntime:
                 )
             except Exception as exc:
                 log.exception("decide 执行失败")
-                state.answer = "抱歉，本次决策失败，未能得到可靠依据。"
+                state.answer = "抱歉，本次决策失败，未能得到可靠依据。请稍后重试，或补充资料后换一种问法。"
                 state.refused = True
                 state.stop_reason = "decide_error"
                 state.trace.append({
@@ -231,7 +231,7 @@ class AgentRuntime:
                     state.stop_reason = "no_progress"
                     state.answer = (
                         "抱歉，连续多次重复相同的工具调用且没有新进展，"
-                        "未能得到可靠依据。"
+                        "未能得到可靠依据。请补充相关资料、换一种问法，或稍后重试。"
                     )
                     state.trace.append({
                         "type": "no_progress",
@@ -264,6 +264,6 @@ class AgentRuntime:
         if not state.finished and not state.refused:
             state.stop_reason = "max_steps"
         if not state.finished:
-            state.answer = state.answer or "抱歉，本次检索未能得到可靠依据。"
+            state.answer = state.answer or "抱歉，本次检索未能得到可靠依据。请补充相关资料、换一种问法，或稍后重试。"
             state.refused = True
         return state

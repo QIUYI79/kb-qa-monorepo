@@ -28,7 +28,7 @@ from .verifier import verify
 log = logging.getLogger(__name__)
 
 MAX_VERIFIER_RETRY = 1
-SAFE_REFUSAL = "抱歉，本次问答未能获得可验证的依据。"
+SAFE_REFUSAL = "抱歉，本次问答未能获得可验证的依据。你可以补充相关资料、换一种问法，或稍后重试。"
 
 
 @dataclass

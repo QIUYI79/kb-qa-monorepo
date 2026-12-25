@@ -22,6 +22,7 @@ from agent_runtime.observability import (
 )
 
 from .agent import answer
+from .clarify import detect_clarification
 from .sessions import SessionMemoryStore
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -88,6 +89,7 @@ class AgentChatOut(BaseModel):
     trace: list[dict]
     trace_id: str = ""
     session_id: str = ""
+    needs_clarification: bool = False
 
 
 def create_app() -> FastAPI:
@@ -166,6 +168,38 @@ def create_app() -> FastAPI:
                        "user_id": req.user_id,
                        "has_session_memory": True},
             ) as span:
+                clarify = detect_clarification(
+                    req.question,
+                    mode=req.mode,
+                    role=req.role,
+                    resume=req.resume,
+                    job_description=req.job_description,
+                    history=seed_history,
+                )
+                if clarify:
+                    span.output = {
+                        "answer": clarify,
+                        "route": "clarify",
+                        "needs_clarification": True,
+                        "session_id": session_id,
+                    }
+                    span.attrs.update({
+                        "route": "clarify",
+                        "needs_clarification": True,
+                    })
+                    return AgentChatOut(
+                        answer=clarify,
+                        citations=[],
+                        bad_citations=[],
+                        sources=[],
+                        attempts=0,
+                        refused=False,
+                        route="clarify",
+                        trace=[],
+                        trace_id=trace_id,
+                        session_id=session_id,
+                        needs_clarification=True,
+                    )
                 result = await answer(
                     req.question,
                     req.jwt_token,
@@ -231,6 +265,41 @@ def create_app() -> FastAPI:
                                "has_session_memory": True},
                     ) as span:
                         try:
+                            clarify = detect_clarification(
+                                req.question,
+                                mode=req.mode,
+                                role=req.role,
+                                resume=req.resume,
+                                job_description=req.job_description,
+                                history=seed_history,
+                            )
+                            if clarify:
+                                bus.publish("thinking", {"stage": "clarify"}, step=0)
+                                bus.publish("final", {
+                                    "answer": clarify,
+                                    "citations": [],
+                                    "bad_citations": [],
+                                    "sources": [],
+                                    "attempts": 0,
+                                    "refused": False,
+                                    "route": "clarify",
+                                    "stop_reason": "clarify",
+                                    "trace_id": trace_id,
+                                    "session_id": session_id,
+                                    "trace": [],
+                                    "needs_clarification": True,
+                                })
+                                span.output = {
+                                    "answer": clarify,
+                                    "route": "clarify",
+                                    "needs_clarification": True,
+                                    "session_id": session_id,
+                                }
+                                span.attrs.update({
+                                    "route": "clarify",
+                                    "needs_clarification": True,
+                                })
+                                return
                             result = await answer(
                                 req.question,
                                 req.jwt_token,
