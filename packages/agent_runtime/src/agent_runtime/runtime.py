@@ -2,11 +2,18 @@
 import asyncio
 import json
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
 from pydantic import BaseModel, ValidationError
 
+from .errors import (
+    MANUAL,
+    NON_RETRYABLE,
+    RETRYABLE,
+    classify_error,
+)
 from .events import EventBus
 from .observability import trace_span
 
@@ -66,7 +73,18 @@ class ToolRegistry:
         return "\n".join(lines)
 
     async def call(self, name: str, args: dict,
-                   timeout: float = DEFAULT_TIMEOUT) -> str:
+                   timeout: float | None = None) -> str:
+        if timeout is None:
+            raw_timeout = (os.getenv("TOOL_TIMEOUT", "") or "").strip()
+            if raw_timeout:
+                try:
+                    timeout = max(0.01, float(raw_timeout))
+                except ValueError:
+                    log.warning("TOOL_TIMEOUT=%r 不是数字，使用默认 %.1fs",
+                                raw_timeout, DEFAULT_TIMEOUT)
+                    timeout = DEFAULT_TIMEOUT
+            else:
+                timeout = DEFAULT_TIMEOUT
         with trace_span(
             f"tool.{name}",
             kind="tool",
@@ -74,18 +92,20 @@ class ToolRegistry:
             input={"tool": name, "args": args},
             attrs={"tool": name},
         ) as span:
+            def _fail(msg: str, category: str) -> str:
+                span.attrs["error_category"] = category
+                span.fail(msg)
+                span.output = msg
+                return msg
+
             tool = self._tools.get(name)
             if tool is None:
-                msg = f"ERROR: 未知工具 {name}，可用: {self.names()}"
-                span.fail(msg)
-                span.output = msg
-                return msg
+                msg = f"ERROR: 未知工具 {name}，可用: {self.names()} [{NON_RETRYABLE}]"
+                return _fail(msg, NON_RETRYABLE)
             if not isinstance(args, dict):
                 msg = (f"ERROR: 参数必须是 JSON 对象，收到 "
-                       f"{type(args).__name__}")
-                span.fail(msg)
-                span.output = msg
-                return msg
+                       f"{type(args).__name__} [{NON_RETRYABLE}]")
+                return _fail(msg, NON_RETRYABLE)
             if tool.args_model is not None:
                 try:
                     args = tool.args_model.model_validate(args).model_dump()
@@ -93,26 +113,27 @@ class ToolRegistry:
                     first = exc.errors()[0]
                     loc = ".".join(str(part) for part in first.get("loc", ()))
                     prefix = f"{loc}: " if loc else ""
-                    msg = f"ERROR: 参数校验失败: {prefix}{first.get('msg', '')}"
-                    span.fail(msg)
-                    span.output = msg
-                    return msg
+                    msg = (
+                        f"ERROR: 参数校验失败: {prefix}{first.get('msg', '')} "
+                        f"[{NON_RETRYABLE}]"
+                    )
+                    return _fail(msg, NON_RETRYABLE)
             try:
                 result = await asyncio.wait_for(tool.fn(**args), timeout=timeout)
                 obs = json.dumps(result, ensure_ascii=False, default=str)[:MAX_OBS_CHARS]
+                span.attrs.update({"ok": True, "error_category": ""})
                 span.output = obs
                 return obs
             except asyncio.TimeoutError:
-                msg = f"ERROR: 工具 {name} 超时({timeout}s)"
-                span.fail(msg)
-                span.output = msg
-                return msg
+                msg = f"ERROR: 工具 {name} 超时({timeout}s) [{RETRYABLE}]"
+                return _fail(msg, RETRYABLE)
             except Exception as exc:
-                log.exception("工具 %s 执行失败", name)
-                msg = f"ERROR: 工具 {name} 失败: {exc}"
-                span.fail(msg)
-                span.output = msg
-                return msg
+                category = classify_error(exc)
+                log.warning("工具 %s 执行失败 category=%s: %s",
+                            name, category, exc)
+                msg = f"ERROR: 工具 {name} 失败: {exc} [{category}]"
+                span.attrs["exception_type"] = type(exc).__name__
+                return _fail(msg, category)
 
 
 @dataclass
@@ -158,13 +179,15 @@ class AgentRuntime:
                 )
             except Exception as exc:
                 log.exception("decide 执行失败")
+                category = classify_error(exc)
                 state.answer = "抱歉，本次决策失败，未能得到可靠依据。请稍后重试，或补充资料后换一种问法。"
                 state.refused = True
                 state.stop_reason = "decide_error"
                 state.trace.append({
                     "type": "error",
                     "step": state.step,
-                    "obs": f"ERROR: decide 失败: {exc}",
+                    "error_category": category,
+                    "obs": f"ERROR: decide 失败: {exc} [{category}]",
                 })
                 self._emit(
                     "error",
@@ -193,7 +216,7 @@ class AgentRuntime:
                 )
                 same_counts[fingerprint] = same_counts.get(fingerprint, 0) + 1
                 if not tool_name:
-                    obs = "ERROR: action=tool 但缺少 tool 字段"
+                    obs = f"ERROR: action=tool 但缺少 tool 字段 [{NON_RETRYABLE}]"
                     self._emit(
                         "error", {"stage": "tool", "message": obs},
                         step=state.step,
@@ -247,7 +270,7 @@ class AgentRuntime:
                     break
                 continue
 
-            obs = f"ERROR: 未知 action {action!r}，只能是 'tool' 或 'finish'"
+            obs = f"ERROR: 未知 action {action!r}，只能是 'tool' 或 'finish' [{NON_RETRYABLE}]"
             self._emit(
                 "error", {"stage": "decision", "message": obs},
                 step=state.step,

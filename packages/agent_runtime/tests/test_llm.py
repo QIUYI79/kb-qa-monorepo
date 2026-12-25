@@ -6,6 +6,7 @@ import pytest
 
 from agent_runtime.llm import (
     BUDGET_REFUSAL,
+    FALLBACK_ANSWER,
     MAX_HISTORY_TOTAL_CHARS,
     ChatClient,
     ChatResult,
@@ -199,6 +200,28 @@ def test_decide_falls_back_to_refusal_after_retries():
     assert "换一种问法" in result["answer"]
 
 
+def test_decide_degrades_with_actionable_answer_when_llm_keeps_failing():
+    fake = FakeChat([RuntimeError("down"), RuntimeError("down")])
+    decide = make_decide(client=fake, max_retry=1)
+
+    result = _run(decide)
+
+    assert result["action"] == "finish"
+    assert result["answer"] == FALLBACK_ANSWER
+    assert len(fake.calls) == 2
+
+
+def test_decide_reads_retry_limit_from_env(monkeypatch):
+    fake = FakeChat(["bad", "bad", "bad", "bad"])
+    monkeypatch.setenv("LLM_DECIDE_MAX_RETRY", "1")
+    decide = make_decide(client=fake)
+
+    result = _run(decide)
+
+    assert len(fake.calls) == 2
+    assert result["action"] == "finish"
+
+
 def test_decide_treats_finish_reason_length_as_parse_failure():
     class SequenceChat:
         def __init__(self, results):
@@ -307,6 +330,89 @@ def test_chat_client_logs_failed_call(monkeypatch, tmp_path):
     assert len(logs) == 1
     assert logs[0]["ok"] is False
     assert logs[0]["error"] == "RuntimeError"
+    assert logs[0]["error_category"] == "non_retryable"
+
+
+def test_chat_client_retry_exhausted_429_logs_retryable(monkeypatch, tmp_path):
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        return httpx.Response(429, text="rate limited")
+
+    client = _make_client(monkeypatch, tmp_path, handler, max_retries=2)
+    with pytest.raises(RuntimeError) as excinfo:
+        client.chat_result([{"role": "user", "content": "hi"}])
+
+    assert calls["n"] == 3
+    assert "429" in str(excinfo.value)
+    logs = _read_logs(tmp_path)
+    assert logs[0]["ok"] is False
+    assert logs[0]["error_category"] == "retryable"
+
+
+def test_chat_client_reads_timeout_and_retry_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENT_LLM_API_KEY", "sk-test")
+    monkeypatch.setenv("LLM_CALL_LOG", str(tmp_path / "llm_calls.jsonl"))
+    monkeypatch.setenv("LLM_TIMEOUT_CONNECT", "1.5")
+    monkeypatch.setenv("LLM_TIMEOUT_READ", "12")
+    monkeypatch.setenv("LLM_TIMEOUT_WRITE", "3")
+    monkeypatch.setenv("LLM_TIMEOUT_POOL", "2")
+    monkeypatch.setenv("LLM_MAX_RETRIES", "4")
+    monkeypatch.setenv("LLM_RETRY_BACKOFF_BASE", "0.25")
+    monkeypatch.setenv("LLM_RETRY_MAX_DELAY", "1.5")
+    monkeypatch.delenv("AGENT_LLM_FALLBACK_MODEL", raising=False)
+    http = httpx.Client(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json=_ok_body("ok"))))
+
+    client = ChatClient(http_client=http)
+
+    assert client._timeout.connect == 1.5
+    assert client._timeout.read == 12.0
+    assert client._timeout.write == 3.0
+    assert client._timeout.pool == 2.0
+    assert client._max_retries == 4
+    assert client._backoff_base == 0.25
+    assert client._retry_max_delay == 1.5
+
+
+def test_chat_client_switches_to_fallback_model(monkeypatch, tmp_path):
+    models = []
+
+    def handler(request):
+        payload = json.loads(request.content.decode("utf-8"))
+        models.append(payload["model"])
+        if payload["model"] == "primary-model":
+            return httpx.Response(500, text="primary down")
+        return httpx.Response(200, json=_ok_body("fallback ok"))
+
+    monkeypatch.setenv("AGENT_LLM_FALLBACK_MODEL", "fallback-model")
+    client = _make_client(monkeypatch, tmp_path, handler,
+                          model="primary-model", max_retries=1)
+    res = client.chat_result([{"role": "user", "content": "hi"}])
+
+    assert res.content == "fallback ok"
+    assert res.model == "fallback-model"
+    assert models == ["primary-model", "primary-model", "fallback-model"]
+    logs = _read_logs(tmp_path)
+    assert logs[-1]["ok"] is True
+    assert logs[-1]["model"] == "fallback-model"
+
+
+def test_chat_client_reports_clear_error_when_fallback_also_fails(monkeypatch, tmp_path):
+    def handler(request):
+        return httpx.Response(500, text="down")
+
+    monkeypatch.setenv("AGENT_LLM_FALLBACK_MODEL", "fallback-model")
+    client = _make_client(monkeypatch, tmp_path, handler,
+                          model="primary-model", max_retries=0)
+    with pytest.raises(RuntimeError) as excinfo:
+        client.chat_result([{"role": "user", "content": "hi"}])
+
+    assert "备用模型" in str(excinfo.value)
+    logs = _read_logs(tmp_path)
+    assert logs[0]["ok"] is False
+    assert logs[0]["error_category"] == "retryable"
 
 
 def test_chat_client_does_not_retry_400(monkeypatch, tmp_path):

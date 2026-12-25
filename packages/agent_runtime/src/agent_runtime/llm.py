@@ -22,6 +22,7 @@ import httpx
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from .config import get_api_key, get_env
+from .errors import classify_error
 from .observability import (
     get_session_id,
     get_trace_id,
@@ -49,6 +50,29 @@ DEFAULT_MODEL = "deepseek-ai/DeepSeek-V3"
 # 2.6：会话 token 预算（进程内计数，重启就清空；生产应放 Redis）
 _SESSION_TOKENS: dict[str, int] = {}
 BUDGET_REFUSAL = "抱歉，本次会话的 token 预算已用完，请稍后再试。"
+FALLBACK_ANSWER = "抱歉，模型服务暂时不可用，请稍后重试或换一种问法。"
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = (get_env(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        log.warning("%s=%r 不是数字，使用默认值 %s", name, raw, default)
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = (get_env(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        log.warning("%s=%r 不是整数，使用默认值 %s", name, raw, default)
+        return default
 
 DECIDE_SYSTEM = """你是一个 Agent 的决策器。根据目标和已执行的步骤，决定下一步。
 
@@ -143,7 +167,8 @@ def _log_path() -> Path:
 
 def log_llm_call(feature: str, model: str | None, usage: dict | None,
                  latency_ms: float, *, ok: bool = True,
-                 error: str | None = None) -> None:
+                 error: str | None = None,
+                 error_category: str | None = None) -> None:
     """2.6：每次 LLM 调用 append 一行 jsonl；写日志失败绝不影响主流程。"""
     try:
         usage = usage or {}
@@ -157,6 +182,7 @@ def log_llm_call(feature: str, model: str | None, usage: dict | None,
             "latency_ms": round(float(latency_ms), 1),
             "ok": bool(ok),
             "error": error,
+            "error_category": error_category,
             "trace_id": get_trace_id(),
             "session_id": get_session_id(),
             "user_id": get_user_id(),
@@ -198,25 +224,39 @@ def reset_session_budget() -> None:
 class ChatClient:
     def __init__(self, base_url: str | None = None, model: str | None = None,
                  timeout: float | httpx.Timeout | None = None,
-                 max_retries: int = 2, feature: str = "unknown",
-                 backoff_base: float = RETRY_BASE_DELAY,
+                 max_retries: int | None = None, feature: str = "unknown",
+                 backoff_base: float | None = None,
                  http_client: httpx.Client | None = None) -> None:
         self._api_key = get_api_key()
         self._base_url = (base_url or get_env(
             "AGENT_LLM_BASE_URL", DEFAULT_BASE_URL)).rstrip("/")
         self._model = model or get_env("AGENT_LLM_MODEL", DEFAULT_MODEL)
         if timeout is None:
-            timeout = httpx.Timeout(connect=5.0, read=60.0, write=10.0, pool=5.0)
+            timeout = httpx.Timeout(
+                connect=_env_float("LLM_TIMEOUT_CONNECT", 5.0),
+                read=_env_float("LLM_TIMEOUT_READ", 60.0),
+                write=_env_float("LLM_TIMEOUT_WRITE", 10.0),
+                pool=_env_float("LLM_TIMEOUT_POOL", 5.0),
+            )
         elif isinstance(timeout, (int, float)):
             timeout = httpx.Timeout(timeout)
         self._timeout = timeout
+        if max_retries is None:
+            max_retries = _env_int("LLM_MAX_RETRIES", 2)
         self._max_retries = max(0, int(max_retries))
         self._feature = feature
-        self._backoff_base = backoff_base
+        if backoff_base is None:
+            backoff_base = _env_float("LLM_RETRY_BACKOFF_BASE", RETRY_BASE_DELAY)
+        self._backoff_base = max(0.0, float(backoff_base))
+        self._retry_max_delay = max(0.0, _env_float(
+            "LLM_RETRY_MAX_DELAY", RETRY_MAX_DELAY))
+        self._fallback_model = (
+            (get_env("AGENT_LLM_FALLBACK_MODEL") or "").strip() or None
+        )
         self._client = http_client or httpx.Client(timeout=timeout)
 
     def _backoff(self, attempt: int, reason: str) -> None:
-        delay = min(RETRY_MAX_DELAY, self._backoff_base * (2 ** attempt))
+        delay = min(self._retry_max_delay, self._backoff_base * (2 ** attempt))
         if self._backoff_base > 0:
             delay += random.uniform(0, RETRY_JITTER)
         log.warning("LLM 第 %s 次请求失败（%s），%.2fs 后重试",
@@ -266,6 +306,7 @@ class ChatClient:
             "temperature": payload.get("temperature"),
             "messages": messages,
         }
+        used_fallback = False
         with trace_span(
             "llm.call",
             kind="llm",
@@ -275,25 +316,53 @@ class ChatClient:
         ) as span:
             t0 = time.perf_counter()
             try:
-                resp = self._post(payload)
+                try:
+                    resp = self._post(payload)
+                except Exception as primary_exc:
+                    can_fallback = (
+                        self._fallback_model is not None
+                        and self._fallback_model != self._model
+                    )
+                    if not can_fallback:
+                        raise
+                    log.warning(
+                        "主模型 %s 调用失败，切换备用模型 %s: %s",
+                        self._model, self._fallback_model, primary_exc,
+                    )
+                    fallback_payload = dict(payload, model=self._fallback_model)
+                    try:
+                        resp = self._post(fallback_payload)
+                    except Exception as fallback_exc:
+                        raise RuntimeError(
+                            f"LLM 主模型与备用模型均失败（降级）："
+                            f"primary={primary_exc}; fallback={fallback_exc}"
+                        ) from primary_exc
+                    used_fallback = True
                 latency_ms = (time.perf_counter() - t0) * 1000
                 data = resp.json()
                 choice = data["choices"][0]
+                model_used = self._fallback_model if used_fallback else self._model
                 result = ChatResult(
                     content=choice["message"]["content"],
                     usage=data.get("usage"),
                     finish_reason=choice.get("finish_reason"),
                     latency_ms=round(latency_ms, 1),
-                    model=self._model,
+                    model=model_used or "",
                 )
             except Exception as exc:
                 latency_ms = (time.perf_counter() - t0) * 1000
                 log_llm_call(self._feature, self._model, None, latency_ms,
-                             ok=False, error=type(exc).__name__)
+                             ok=False, error=type(exc).__name__,
+                             error_category=classify_error(exc))
                 span.fail(f"{type(exc).__name__}: {exc}")
-                span.attrs.update({"ok": False, "latency_ms": round(latency_ms, 1)})
+                span.attrs.update({
+                    "ok": False,
+                    "latency_ms": round(latency_ms, 1),
+                    "error_category": classify_error(exc),
+                    "fallback_model": self._fallback_model or "",
+                })
                 raise
-            log_llm_call(self._feature, self._model, result.usage,
+            log_llm_call(self._feature, result.model, result.usage,
                          result.latency_ms, ok=True)
             usage = result.usage or {}
             span.output = {
@@ -305,6 +374,8 @@ class ChatClient:
                 "ok": True,
                 "latency_ms": result.latency_ms,
                 "finish_reason": result.finish_reason,
+                "model": result.model,
+                "fallback_model_used": used_fallback,
                 "prompt_tokens": int(usage.get("prompt_tokens") or 0),
                 "completion_tokens": int(usage.get("completion_tokens") or 0),
                 "total_tokens": int(usage.get("total_tokens") or 0),
@@ -457,11 +528,17 @@ def _render_context(context: dict | None) -> str:
 
 
 def make_decide(client: ChatClient | None = None,
-                max_retry: int = MAX_DECIDE_RETRY,
+                max_retry: int | None = None,
                 session_id: str | None = None,
                 few_shot: bool = True):
     chat_client = client or ChatClient(feature="decide")
     json_mode = get_env("LLM_JSON_MODE", "1") == "1"
+    retry_limit = (
+        MAX_DECIDE_RETRY if max_retry is None
+        else max(0, int(max_retry))
+    )
+    if max_retry is None:
+        retry_limit = max(0, _env_int("LLM_DECIDE_MAX_RETRY", retry_limit))
 
     def _call(messages: list[dict]) -> ChatResult:
         extra: dict[str, Any] = {"temperature": 0.0}
@@ -496,7 +573,8 @@ def make_decide(client: ChatClient | None = None,
         base_messages.append({"role": "user", "content": user_content})
 
         last_raw: str | None = None
-        for attempt in range(max_retry + 1):
+        saw_exception = False
+        for attempt in range(retry_limit + 1):
             messages = list(base_messages)
             if last_raw is not None:
                 preview = last_raw[:120].replace("\n", " ")
@@ -510,7 +588,9 @@ def make_decide(client: ChatClient | None = None,
             try:
                 result = await asyncio.to_thread(_call, messages)
             except Exception as exc:
-                log.warning("decide 第 %s 次调用失败: %s", attempt + 1, exc)
+                saw_exception = True
+                log.warning("decide 第 %s 次调用失败（%s）: %s",
+                            attempt + 1, classify_error(exc), exc)
                 continue
             if session_id:
                 usage = result.usage or {}
@@ -529,6 +609,12 @@ def make_decide(client: ChatClient | None = None,
             preview = raw[:120] if isinstance(raw, str) else repr(raw)
             log.warning("decide 第 %s 次解析失败：%r", attempt + 1, preview)
 
+        if saw_exception and last_raw is None:
+            return {
+                "thought": "模型调用持续失败，降级兜底",
+                "action": "finish",
+                "answer": FALLBACK_ANSWER,
+            }
         return {
             "thought": "决策解析失败，兜底拒答",
             "action": "finish",

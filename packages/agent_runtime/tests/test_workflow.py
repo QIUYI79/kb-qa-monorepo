@@ -127,3 +127,65 @@ def test_snapshot_and_restore_mid_flow():
     assert restored.state == "awaiting_reason"
     assert restored.slots["order_id"] == "ORD-003"
     assert restored.handle("不想要了").state == "awaiting_confirm"
+
+
+def test_refund_idempotency_key_returns_first_result_and_different_key_runs():
+    calls = []
+
+    def refund(order_id, reason, idempotency_key=None):
+        calls.append((order_id, reason, idempotency_key))
+        return {"ok": True, "refund_id": f"R-{len(calls)}"}
+
+    wf = RefundWorkflow(list_orders=lambda: list(ORDERS), refund=refund)
+    first = wf.refund("ORD-001", "坏了", idempotency_key="k1")
+    second = wf.refund("ORD-001", "坏了", idempotency_key="k1")
+    third = wf.refund("ORD-001", "坏了", idempotency_key="k2")
+
+    assert first == second == {"ok": True, "refund_id": "R-1"}
+    assert third == {"ok": True, "refund_id": "R-2"}
+    assert [c[2] for c in calls] == ["k1", "k2"]
+
+
+def test_refund_timeout_retry_uses_same_key_and_success_is_not_repeated():
+    calls = []
+
+    def refund(order_id, reason, idempotency_key=None):
+        calls.append(idempotency_key)
+        if len(calls) == 1:
+            raise TimeoutError("下游超时，但可能已执行")
+        return {"ok": True, "refund_id": "R-ok"}
+
+    wf = RefundWorkflow(list_orders=lambda: list(ORDERS), refund=refund)
+    wf.handle("退款")
+    wf.handle("1")
+    wf.handle("原因")
+    first = wf.handle("确认")
+    assert first.action == "error" and first.state == "awaiting_confirm"
+    key = wf.slots["idempotency_key"]
+    second = wf.handle("确认")
+    assert second.state == "done"
+    assert len(calls) == 2 and calls[0] == calls[1] == key
+    # 已成功后再用同一个 key 重试，直接命中缓存，不再调用下游
+    again = wf.refund("ORD-001", "原因", idempotency_key=key)
+    assert again == {"ok": True, "refund_id": "R-ok"}
+    assert len(calls) == 2
+
+
+def test_idempotency_results_survive_snapshot_restore():
+    calls = []
+
+    def refund(order_id, reason, idempotency_key=None):
+        calls.append(idempotency_key)
+        return {"ok": True, "refund_id": "R-1"}
+
+    wf = RefundWorkflow(list_orders=lambda: list(ORDERS), refund=refund)
+    wf.refund("ORD-001", "坏了", idempotency_key="k-snap")
+    restored = RefundWorkflow.from_snapshot(
+        wf.snapshot(),
+        list_orders=lambda: list(ORDERS),
+        refund=refund,
+    )
+    assert restored.refund("ORD-001", "坏了", idempotency_key="k-snap") == {
+        "ok": True, "refund_id": "R-1",
+    }
+    assert calls == ["k-snap"]
