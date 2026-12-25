@@ -3,7 +3,8 @@
 The Agent only defines its own context and delegates runtime concerns to the
 shared package. It does not know about Chroma, embeddings, tenants, or SQL.
 """
-from agent_runtime import AgentResult, run_rag_agent
+from agent_runtime import AgentResult, EventBus, run_rag_agent
+from agent_runtime.memory import SessionMemory
 
 from .prompts import build_interview_instructions
 from .questions import make_score_tool, make_question_tool
@@ -23,6 +24,8 @@ async def answer(
     max_steps: int = 6,
     session_id: str | None = None,
     user_id: str | None = None,
+    session_memory: SessionMemory | None = None,
+    event_bus: EventBus | None = None,
 ) -> AgentResult:
     mode = "mock" if mode == "mock" else "qa"
     context = {
@@ -52,4 +55,6 @@ async def answer(
         max_steps=max_steps,
         session_id=session_id,
         user_id=user_id,
+        session_memory=session_memory,
+        event_bus=event_bus,
     )

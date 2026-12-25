@@ -234,7 +234,7 @@
           </label>
         </div>
       </details>
-      <div class="hint">提示：当前对话历史由本页面维护并随每次请求传入 Agent；刷新页面后会清空，属于前端会话记忆。</div>
+      <div class="hint">提示：同一会话由服务端按 session_id 维护记忆并压缩摘要；前端仍保留一份历史用于展示。清空对话会开启新的 session。</div>
     </aside>
 
     <section class="card chat-card">
@@ -249,7 +249,7 @@
       </div>
     </section>
   </div>
-  <div class="footnote">需要先在另一个终端启动 kb-qa（8000），再启动 Agent 服务（8001）。接口：POST /agent/chat。</div>
+  <div class="footnote">需要先在另一个终端启动 kb-qa（8000），再启动 Agent 服务（8001）。接口：POST /agent/chat/stream（SSE 流式状态与最终回答）。</div>
 </div>
 
 <script>
@@ -265,10 +265,43 @@
   const jdEl = document.getElementById("jobDescription");
 
   const apiUrl = location.protocol === "file:"
-    ? "http://127.0.0.1:8001/agent/chat"
-    : "/agent/chat";
+    ? "http://127.0.0.1:8001/agent/chat/stream"
+    : "/agent/chat/stream";
   let history = [];
+  let sessionId = "";
+  try { sessionId = sessionStorage.getItem("interview_session_id") || ""; } catch (e) { sessionId = ""; }
   let loading = false;
+
+  async function readSSE(resp, onEvent) {
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    function consume(block) {
+      let name = "";
+      const dataLines = [];
+      for (const line of block.split("\n")) {
+        if (line.startsWith("event:")) name = line.slice(6).trim();
+        else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+      }
+      if (!dataLines.length) return;
+      let payload;
+      try { payload = JSON.parse(dataLines.join("\n")); } catch (e) { return; }
+      onEvent(name || payload.type || "message", payload);
+    }
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buffer.indexOf("\n\n")) >= 0) {
+        const block = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 2);
+        consume(block);
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) consume(buffer);
+  }
 
   function addMessage(role, text, data = null, extraClass = "") {
     const row = document.createElement("div");
@@ -320,6 +353,8 @@
 
   function resetChat() {
     history = [];
+    sessionId = "";
+    try { sessionStorage.removeItem("interview_session_id"); } catch (e) {}
     messagesEl.innerHTML = "";
     addMessage("assistant", "你好，我是 Interview Agent。填入 JWT 后可以开始知识问答；切换到「模拟面试」并填写岗位、简历或 JD 后，我可以按岗位进行追问和评分。");
     questionEl.focus();
@@ -362,18 +397,51 @@
           mode: modeEl.value,
           role: roleEl.value.trim(),
           resume: resumeEl.value.trim(),
-          job_description: jdEl.value.trim()
+          job_description: jdEl.value.trim(),
+          session_id: sessionId || null
         })
       });
-      const data = await resp.json();
       if (!resp.ok) {
-        throw new Error(data.detail ? JSON.stringify(data.detail) : ("HTTP " + resp.status));
+        let detail = "HTTP " + resp.status;
+        try {
+          const errorBody = await resp.json();
+          if (errorBody.detail) detail = JSON.stringify(errorBody.detail);
+        } catch (e) {}
+        throw new Error(detail);
+      }
+      if (!resp.body) throw new Error("当前浏览器不支持流式响应");
+
+      let finalData = null;
+      let streamError = "";
+      await readSSE(resp, (name, payload) => {
+        const data = (payload && payload.data) || {};
+        if (name === "thinking") {
+          loadingRow.textContent = data.stage === "fast_path"
+            ? "正在快速检索知识库…"
+            : "Agent 正在思考…";
+        } else if (name === "tool_call") {
+          loadingRow.textContent = "正在调用工具：" + (data.tool || "未知工具") + "…";
+        } else if (name === "tool_result") {
+          loadingRow.textContent = data.ok
+            ? "工具返回，继续整理答案…"
+            : "工具调用失败，Agent 正在尝试兜底…";
+        } else if (name === "error") {
+          streamError = data.message || "未知错误";
+          loadingRow.textContent = "出错：" + streamError;
+        } else if (name === "final") {
+          finalData = data;
+        }
+      });
+      if (!finalData) throw new Error(streamError || "流式响应未返回最终结果");
+      if (finalData.session_id) {
+        sessionId = finalData.session_id;
+        try { sessionStorage.setItem("interview_session_id", sessionId); } catch (e) {}
       }
       history = previousHistory.concat([
         { role: "user", content: question },
-        { role: "assistant", content: data.answer || "" }
+        { role: "assistant", content: finalData.answer || "" }
       ]);
-      addMessage("assistant", data.answer || "（空回答）", data);
+      addMessage("assistant", finalData.answer || "（空回答）", finalData);
     } catch (err) {
       addMessage("assistant", "请求失败：" + err.message + "\n请确认 kb-qa(8000) 与 Agent 服务(8001) 都已启动，JWT 未过期。", null, "error");
     } finally {

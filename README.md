@@ -338,13 +338,38 @@ kb-qa-monorepo/
   "attempts": 1,
   "refused": false,
   "route": "agent",
-  "trace": []
+  "trace": [],
+  "session_id": "sess_..."
 }
 ```
 
 - `mode=qa`：知识问答，简单问题走 `/api/v1/rag/answer` fast path，复杂/多轮问题走 Agent 循环，要求引用校验。
 - `mode=mock`：模拟面试，注入面试官指令，可调用 `pick_question` / `score_answer` 工具，不强制检索引用。
-- `history` 当前由前端页面维护并随请求传入；刷新页面会清空，后续可在服务层扩展 `session_id` 持久化会话。
+- 会话记忆：服务端按 `session_id` 维护 `SessionMemory`（进程内，LRU 上限 256）；首次请求用请求体 `history` 初始化，之后同一 `session_id` 的后续轮次由服务端记忆提供 history，响应会回传 `session_id`。前端把 `session_id` 存在 `sessionStorage`，「清空对话」会开启新 session。进程内存储只适用于单实例 Demo，重启丢失。
+- MCP：默认走 HTTP retrieve；设置 `MCP_ENABLED=1` 时，`run_rag_agent` 先调用 kb-qa `/api/auth/me` 解析 JWT 对应 `tenant_id`，再开启 stdio MCP session 用 `retrieve` 工具替换 HTTP 检索；取不到 tenant 或 MCP 启动失败会记录 warning 并回退 HTTP。
+
+### `POST /agent/chat/stream`（SSE，Interview Agent 服务，8001）
+
+请求体与 `/agent/chat` 相同；响应为 `text/event-stream`，按步骤推送：
+
+```text
+event: thinking
+data: {"type":"thinking","step":1,"data":{"stage":"decide"}}
+
+event: tool_call
+data: {"type":"tool_call","step":1,"data":{"tool":"retrieve","args":{...}}}
+
+event: tool_result
+data: {"type":"tool_result","step":1,"data":{"tool":"retrieve","ok":true,"obs":"..."}}
+
+event: final
+data: {"type":"final","step":0,"data":{"answer":"...","session_id":"sess_...", ...}}
+```
+
+- 事件类型：`thinking` / `tool_call` / `tool_result` / `error` / `final`；异常时可能只收到 `error`，不保证有 `final`。
+- 进程内最小 `EventBus`（`packages/agent_runtime/src/agent_runtime/events.py`）只服务单次运行/单个 SSE 连接，不是 Kafka/RabbitMQ。
+- 当前 SSE 推送的是**步骤事件**，最终答案在 `final` 事件一次性返回；不是逐 token 输出。聊天页已改为读取该 SSE 接口并展示「正在思考 / 调用工具 / 工具返回」状态。
+- 原 `/agent/chat` 保持不变，仍返回 JSON。
 
 ## 新增业务 Agent
 

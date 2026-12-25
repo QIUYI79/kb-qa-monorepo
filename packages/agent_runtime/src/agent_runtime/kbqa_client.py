@@ -59,6 +59,30 @@ class KbqaClient:
             }
             return data
 
+    async def _get(self, path: str) -> dict:
+        with trace_span(
+            "http.kbqa",
+            kind="http",
+            component="agent_runtime",
+            input={"method": "GET", "path": path},
+            attrs={"path": path},
+        ) as span:
+            headers = {**self._headers, **trace_headers()}
+            resp = await self._client.get(path, headers=headers)
+            if resp.status_code != 200:
+                detail = resp.text[:300]
+                msg = f"kb-qa {path} 请求失败 {resp.status_code}: {detail}"
+                span.fail(msg)
+                span.attrs["status_code"] = resp.status_code
+                raise RuntimeError(msg)
+            data = resp.json()
+            span.attrs["status_code"] = resp.status_code
+            span.output = {
+                "status_code": resp.status_code,
+                "keys": sorted(data.keys()) if isinstance(data, dict) else [],
+            }
+            return data
+
     async def retrieve(self, question: str, top_k: int = 3) -> dict:
         if not question or not question.strip():
             raise ValueError("question 不能为空")
@@ -78,6 +102,10 @@ class KbqaClient:
             "/api/v1/rag/answer",
             {"question": question, "top_k": top_k},
         )
+
+    async def whoami(self) -> dict:
+        """当前 JWT 对应的用户与 tenant；tenant 由 kb-qa 服务端查库得出。"""
+        return await self._get("/api/auth/me")
 
     async def aclose(self) -> None:
         await self._client.aclose()

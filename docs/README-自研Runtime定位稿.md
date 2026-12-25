@@ -1,0 +1,177 @@
+# kb-qa-monorepo README 定位稿：自研 Agent Runtime + 私有化 AI 助理
+
+> 依据：分支 `feat/ch6-12-positioning`（从 `219a719` 切出，含 pre-6 三项：服务端会话记忆、MCP 开关、进程内 EventBus + SSE）。本文的"已实现 / 未接入"全部按代码现状写，不按设计稿写。
+> 用法：第 1 节可直接替换现有 README 开头；第 8、9 节可直接用于简历和面试。
+
+---
+
+## 1. README 开头（直接替换 README 第 3–16 行，徽章行保留）
+
+```markdown
+**自研 Agent Runtime 底座 + 跑在上面的私有化 AI 助理（面试场景），单仓库多运行单元。**
+
+`packages/agent_runtime` 是不依赖 LangGraph 跑主循环的 Agent 运行时：工具注册中心、
+decide–act 循环、快慢路由、verifier 三档裁决、trace、成本记账、进程内事件总线都在自己手里，行为可测。
+上面跑一个业务 Agent `agents/interview_agent`：知识库问答 + 模拟面试（简历 / JD 注入、抽题、评分），
+服务端按 `session_id` 维护会话记忆，`/agent/chat/stream` 以 SSE 推送步骤事件，
+SQLite + Chroma + Redis 都在本机，Docker Compose 一键起，可整体私有化部署。
+
+- `services/kb-qa`：多租户 RAG HTTP 服务，负责文档入库、检索、RAG 回答、JWT 租户隔离和引用溯源。
+- `packages/agent_runtime`：自研 Agent 运行时（循环 / 工具注册中心 / 路由 / verifier / 记忆 / 规划 / MCP / 状态图 / HITL / 可观测 / 成本 / 事件总线）。
+- `agents/interview_agent`：私有化 AI 助理 Demo：`qa` 知识库问答 + `mock` 模拟面试 + 会话记忆 + SSE 聊天页。
+- `tests/contract`：跨服务契约测试。
+- `deploy/docker-compose.yml`：Redis、kb-qa API、kb-qa Worker、interview_agent 的一键编排。
+```
+
+---
+
+## 2. 架构图
+
+```mermaid
+flowchart TB
+    subgraph DEMO["agents/interview_agent（私有化 AI 助理 Demo，:8001）"]
+        UI["单文件聊天页"] --> CHAT["POST /agent/chat<br/>POST /agent/chat/stream（SSE）"]
+        CHAT --> MEM["SessionMemoryStore<br/>session_id -> SessionMemory"]
+        CHAT --> QA["mode=qa 知识库问答"]
+        CHAT --> MOCK["mode=mock 模拟面试<br/>简历 / JD / 12 题题库 / 评分"]
+    end
+
+    subgraph RT["packages/agent_runtime（自研 Agent Runtime）"]
+        ROUTER["router 快慢分流"] --> FAST["fast path：/api/v1/rag/answer"]
+        ROUTER --> LOOP["AgentRuntime decide–act 循环<br/>max_steps=6 / 无进展退出"]
+        LOOP --> REG["ToolRegistry<br/>schema 自动生成 + Pydantic 校验<br/>15s 超时 + ERROR 回填"]
+        REG --> T1["retrieve（HTTP 或 MCP）"]
+        REG --> T2["calc / refuse"]
+        REG --> T3["pick_question / score_answer"]
+        LOOP --> VER["verifier：accept / retry / refuse"]
+        LOOP --> OBS["trace JSONL + X-Trace-Id"]
+        LOOP --> EV["进程内 EventBus<br/>thinking / tool_call / tool_result / final"]
+    end
+
+    subgraph KB["services/kb-qa（多租户 RAG 服务，:8000）"]
+        API["/api/v1/retrieve<br/>/api/v1/rag/answer<br/>/api/auth/me"] --> RET["retriever：向量 + BM25 + rerank + 查询改写"]
+        RET --> CH[("Chroma")]
+        API --> DB[("SQLite")]
+        W["Celery worker"] --> CH
+        MCP["MCP server（stdio）"] --> RET
+    end
+
+    CHAT --> RT
+    RT -->|"HTTP + Bearer JWT（租户只从 JWT 推导，默认）"| API
+    RT -.->|"MCP_ENABLED=1：先查 /api/auth/me 取 tenant"| MCP
+```
+
+---
+
+## 3. 能力对照：视频里的「从零手搓 Runtime」 vs 本仓库
+
+> 「主链路」= `run_rag_agent` 实际会走到；「独立模块」= 已实现、有单测，但没接进主链路。
+
+| 能力 | 代码位置 | 状态 | 说明 |
+|---|---|---|---|
+| 思考–执行循环 | `runtime.py` `AgentRuntime.run` | ✅ 主链路 | decide → tool / finish；`max_steps=6`；decide 抛异常也兜底拒答 |
+| 工具注册中心 | `runtime.py` `ToolRegistry` | ✅ 主链路 | 重复注册保护；`args_model` 先 Pydantic 校验再执行；15s 超时；未知工具 / 参数错误 / 异常统一回填 `ERROR:`，不打断循环 |
+| 工具体系 | `tools.py`、`interview_agent/questions.py` | ✅ 主链路 | `retrieve`（跨多次检索全局引用编号去重）、`calc`（AST 白名单）、`refuse`；面试专属 `pick_question` / `score_answer` |
+| 快慢分流 | `router.py` + `runner.py` | ✅ 主链路 | 简单问题走 `/api/v1/rag/answer` 单次 RAG，verifier 不过再回退 Agent 循环 |
+| 质量校验 | `verifier.py` + `citations.py` | ✅ 主链路 | accept / retry / refuse 三档；引用越界、空检索、空答案、拒答话术；retry 1 次，仍不过走 `SAFE_REFUSAL` |
+| 可观测 | `observability.py` | ✅ 主链路 | JSONL span；`X-Trace-Id` 从 interview_agent 透传到 kb-qa；`evals/trace_cli.py` list / show / html / replay |
+| 成本 | `llm.py` 记账 + `scripts/llm_cost_report.py` | ✅ 主链路 | 每次 LLM 调用写 JSONL（不记 key / prompt），按 feature、model 汇总 |
+| 评测 | `evals/` | ✅ 在用 | 45 题冻结集（fact 16 / multi 8 / colloquial 8 / refuse 8 / boundary 5）+ bad case 归档 + 回归对比 |
+| 短期 / 长期记忆 | `memory.py` + `sessions.py` | ✅ 短期主链路 / ⚠️ 长期库层 | 服务端 `SessionMemoryStore` 按 `session_id` 维护 `SessionMemory`（首次用请求 history 初始化，LRU 上限 256，响应回传 `session_id`），同一会话后续轮次由服务端记忆提供 history；`LongTermMemory` 有实现和单测，但 HTTP 服务未注入 `user_id` + `long_term_memory`，仍是库层能力 |
+| MCP | `mcp_tools.py` + `services/kb-qa/app/mcp/server.py` + `runner.py` | ✅ 主链路可开关（默认关） | 默认走 HTTP retrieve；`MCP_ENABLED=1` 时先调 `/api/auth/me` 从 JWT 解析 `tenant_id`，再开 stdio MCP session 用 MCP retrieve 替换 HTTP；tenant 为空或 MCP 启动失败记录 warning 并回退 HTTP；有单测 |
+| Plan-and-Execute | `planning.py` | ⚠️ 独立模块 | 先出计划再执行、失败重规划（4.3 对照实现） |
+| 状态机 / 槽位 | `workflow.py` `RefundWorkflow` | ⚠️ 独立模块 | 退款状态机示例（4.5） |
+| LangGraph 状态图 | `langgraph_flow.py` | ⚠️ 独立模块 | route → retrieve → grade → generate → verify → accept / refuse，rewrite 为唯一循环边（4.6 对照） |
+| HITL 中断恢复 | `hitl.py` | ⚠️ 独立模块 | LangGraph + SqliteSaver：`interrupt()` 暂停，`Command(resume=...)` 从断点继续（4.7） |
+| 消息总线 / SSE | `events.py` + `runtime.py` + `runner.py` + `interview_agent/server.py` | ✅ 主链路（SSE 端点） | 最小进程内 `EventBus`（不是 Kafka/RabbitMQ）：`AgentRuntime` 发 `thinking / tool_call / tool_result / error`，`run_rag_agent` 发 `final`；`POST /agent/chat/stream` 以 SSE 推送，聊天页读取并展示「正在思考 / 调用工具 / 工具返回」；原 `/agent/chat` JSON 不变。是步骤事件流，不是逐 token |
+
+---
+
+## 4. 跑在 Runtime 上的私有化 AI 助理（interview_agent）
+
+- 入口：`http://127.0.0.1:8001/` 单文件聊天页 + `POST /agent/chat`（JSON）+ `POST /agent/chat/stream`（SSE）
+- **qa 模式**：知识库问答。简历 / 岗位 / JD 通过 `AgentState.context` 注入 decide prompt；强制引用校验，资料不足拒答
+- **mock 模式**：模拟面试。`MOCK_INSTRUCTIONS`；`pick_question` 从 12 道题库抽题，`score_answer` 给 0–100 评分；不强制引用
+- **会话与 SSE**：服务端 `SessionMemoryStore` 按 `session_id` 维护 `SessionMemory`（首次用请求 `history` 初始化，LRU 256）；`/agent/chat/stream` 推 `thinking / tool_call / tool_result / error / final`，最终答案在 `final` 一次性返回（不是逐 token）。`llm.py` 的 `stream_chat` 有库层首字延迟实测（467ms），不要讲成全链路逐 token 流式
+- **私有化边界**：`docker compose -f deploy/docker-compose.yml up` 四个容器（redis / kb-qa API / kb-qa Worker / interview_agent）；数据落本机 SQLite + Chroma；租户从 JWT 推导，禁止请求体传 `tenant_id`
+- **文档格式**：`.md` / `.markdown` / `.txt`，≤ 5MB，租户内按 md5 去重（重复 409）
+- **模型接入**：LLM 和 Embedding 都是 OpenAI 兼容接口，改 `LLM_BASE_URL` / `EMBEDDING_BASE_URL` 即可换端点；当前实测用的是 DeepSeek-V3 + bge-large-zh-v1.5（云端 API），本地模型未实测，别写"本地推理已跑通"
+
+---
+
+## 5. 实测数据（README 已有，直接引用，不重复展开）
+
+- 检索消融 11 个配置同口径：fixed 切分 hit@3 46.7% → markdown 父子块 66.7%；rerank hit@3 +20、延迟 112→899ms；LLM 类增强（改写 / HyDE / 拆解）本语料上不划算，默认关
+- 工具选择实验（第四章）：30 任务 × 双模型；描述极简会掉分，粒度过粗参数崩塌（Qwen2.5-7B 参数合法率 0%）
+- 端到端（第五章，45 题）：baseline 完成率 80.0%（36/45），平均 token 1816.6，平均费用 0.0043 元/题；`decide` 调用占成本大头（0.147 元 / 0.194 元）
+- 50 轮对话上下文压缩 15,806 → 1,438 token（−91%）
+- 流式首字延迟 467ms
+
+口径和脚本都在 README 正文和 `docs/eval/ch5/`，被追问时直接翻 `evals/README.md`。
+
+---
+
+## 6. 口径边界：能说 / 不能说
+
+**可以说**
+
+- 自研 Agent Runtime，主循环不依赖 LangGraph
+- ToolRegistry、decide–act 循环、快慢路由、verifier 三档裁决、全链路 trace、LLM 成本记账
+- 45 题冻结评测集 + bad case 归档 + 回归对比
+- 服务端会话记忆：`SessionMemoryStore` 按 `session_id` 复用 `SessionMemory`，HTTP 服务已生效；多轮不再依赖前端每次传全量 history
+- MCP 主链路可开关：`MCP_ENABLED=1` 时先查 `/api/auth/me` 取 tenant，再走 stdio MCP retrieve，失败回退 HTTP（默认关闭）
+- 最小进程内 `EventBus` + `/agent/chat/stream` SSE：推 `thinking / tool_call / tool_result / final`，前端展示步骤状态
+- LangGraph 状态图 / HITL / Plan-and-Execute「有实现、有单测」——如实补一句「独立模块，没接主链路」
+
+**不能说**
+
+- ❌「消息总线是 Kafka/RabbitMQ 这类分布式消息队列」——只有进程内最小 EventBus，单次运行/单个 SSE 连接用
+- ❌「前端已经逐 token 流式输出」——`/agent/chat/stream` 推的是步骤事件，最终答案在 `final` 一次性返回；`stream_chat` 的 token 流只是库层实验
+- ❌「所有第四章能力都接进了业务链路」——`LongTermMemory`、规划、状态机、状态图、HITL 仍未接主链路；MCP 是开关、默认走 HTTP
+- ❌「多 Agent 编排」——这是单 Agent + 工具
+- ❌「本地模型私有化推理」——LLM 走的是云端 API
+
+---
+
+## 7. 简历描述
+
+**长版（GitHub / 项目描述栏）**
+
+- 自研 Agent Runtime 并重构为 monorepo：ToolRegistry（Pydantic 参数校验、15s 超时、异常回填）、decide–act 循环（max_steps、无进展退出）、快慢路由、verifier 三档裁决（accept / retry / refuse），主链路不依赖编排框架
+- 建 45 题冻结评测集、bad case 归档与回归对比，baseline 端到端完成率 80%（36/45）；全链路 JSONL trace（X-Trace-Id 跨服务透传、可回放）与 LLM 成本记账
+- 在 Runtime 上实现可私有化部署的面试 AI 助理：知识库问答（引用可校验、拒答兜底）+ 模拟面试（简历 / JD 注入、12 题题库抽题、评分），Docker Compose 四容器一键编排
+
+**短版（一页简历，一行一条）**
+
+- 自研 Agent Runtime：ToolRegistry、decide-act 循环、快慢路由、verifier 三档校验，主链路不依赖编排框架
+- 45 题冻结评测集 + bad case 归档，端到端完成率 80%；全链路 trace 跨服务透传、LLM 成本记账
+- 落地可私有化部署的面试 AI 助理：知识库问答 + 模拟面试 / 评分，Docker Compose 一键编排
+
+---
+
+## 8. 面试讲解稿
+
+**1 分钟版**
+
+> 这个项目起点是一个多租户 RAG 服务，后来我把 Agent 部分抽成公共 runtime，主循环是我自己写的 decide–act，没有用 LangGraph。模型每步只能输出 tool 或者 finish；工具统一注册在 ToolRegistry，Pydantic 先校验参数，15 秒超时，工具报错会变成一条 ERROR 观察回填给模型，循环不中断。循环有 max_steps 和「连续相同调用无进展」的提前退出。答案出来以后 verifier 做三档裁决：accept、retry 带着失败原因重检索一次、否则 refuse 兜底。简单问题先走单次 RAG 的 fast path，verifier 不过再回退 Agent 循环。全链路有 trace，trace_id 从 interview_agent 一路透到 kb-qa。评测我做了 45 题冻结集，baseline 完成率 80%。LangGraph 我用来做状态图和 HITL 的对照实现，主链路不用它。
+
+**高频追问**
+
+| 问题 | 答法 |
+|---|---|
+| 为什么主循环不用 LangGraph？ | 主循环要完全可控：工具校验、超时回填、无进展退出、verifier 重试都要能单测；框架的状态定义和回调会把这些逻辑拆散。LangGraph 我用在状态图（4.6）和 HITL 断点恢复（4.7）做对照，合适的地方用 |
+| 单 Agent 还是多 Agent？ | 单 Agent + 工具。这个场景（RAG 问答 + 引用校验）不需要多 Agent，拆多个只会加调度成本和不确定性 |
+| 记忆做了吗？ | 短期会话记忆已接 HTTP 服务：`SessionMemoryStore` 按 `session_id` 维护 `SessionMemory`，首次用请求 history 初始化，之后服务端提供 history，响应回传 `session_id`，前端存 `sessionStorage`；`LongTermMemory`（JSON、拒存敏感信息）有实现和单测，但还没注入 HTTP 服务 |
+| MCP 接了吗？ | 接了，开关式：写了 stdio MCP client 和 kb-qa 的 MCP server；`MCP_ENABLED=1` 时 runner 先调 `/api/auth/me` 从 JWT 取 tenant，再用 MCP retrieve 替换 HTTP retrieve；取不到 tenant 或启动失败回退 HTTP 并记 warning；默认关闭，单测覆盖 MCP 路径、环境变量触发、两种回退 |
+| 消息总线有吗？ | 有最小进程内 `EventBus`，不是 Kafka/RabbitMQ：`AgentRuntime` 发 `thinking / tool_call / tool_result / error`，`run_rag_agent` 发 `final`；`/agent/chat/stream` 用 SSE 推给前端，聊天页展示「正在思考 / 调用工具 / 工具返回」状态；最终答案在 `final` 一次性返回，不是逐 token |
+| 评测怎么做的？ | 45 题冻结集（fact / multi / colloquial / refuse / boundary），sha256 固化，一条命令出完成率、时延、token、费用、bad case 分类；baseline 与 prompt-strict 做过 A/B，结论是完成率没提升，默认保留 baseline |
+
+---
+
+## 9. Pre-6 收尾状态（2026-12-25）
+
+1. **挂记忆（已做）**：`server.py` 按 `session_id` 创建/复用 `SessionMemory` 传进 `answer()`；首次用请求 history 初始化，响应回传 `session_id`，前端 `sessionStorage` 持久化；清空对话换新 session。`LongTermMemory` 仍未接 HTTP。
+2. **挂 MCP（已做，开关）**：`MCP_ENABLED=1` 时 runner 先查 `/api/auth/me` 取 `tenant_id`，再用 `mcp_tools` 的 retrieve 替换 HTTP retrieve；取不到 tenant / 启动失败回退 HTTP 并记 warning；默认关闭。
+3. **消息总线 + SSE（已做）**：`agent_runtime/events.py` 最小进程内 `EventBus`；runtime/runner 发 `thinking / tool_call / tool_result / error / final`；`POST /agent/chat/stream` 以 SSE 推送；聊天页接入。它是步骤事件流，不是逐 token，也不是分布式消息队列。
+
+> 第 6 章及以后在这三项之上继续；尚未接入主链路的仍是 `LongTermMemory`、Plan-and-Execute、`RefundWorkflow`、LangGraph、HITL。

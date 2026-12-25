@@ -7,6 +7,7 @@ from typing import Any, Awaitable, Callable
 
 from pydantic import BaseModel, ValidationError
 
+from .events import EventBus
 from .observability import trace_span
 
 log = logging.getLogger(__name__)
@@ -130,16 +131,23 @@ class AgentState:
 
 class AgentRuntime:
     def __init__(self, decide_fn: Callable[..., Awaitable[dict]],
-                 registry: ToolRegistry, *, max_same_action: int = 3) -> None:
+                 registry: ToolRegistry, *, max_same_action: int = 3,
+                 event_bus: EventBus | None = None) -> None:
         self._decide = decide_fn
         self.registry = registry
         # 4.3：连续相同 (tool, args) 达到该次数即判定无进展，提前退出。
         self.max_same_action = max(2, int(max_same_action))
+        self.event_bus = event_bus
+
+    def _emit(self, event_type: str, data: dict, *, step: int = 0) -> None:
+        if self.event_bus is not None:
+            self.event_bus.publish(event_type, data, step=step)
 
     async def run(self, state: AgentState) -> AgentState:
         same_counts: dict[str, int] = {}
         while not state.finished and state.step < state.max_steps:
             state.step += 1
+            self._emit("thinking", {"stage": "decide"}, step=state.step)
             try:
                 decision = await self._decide(
                     goal=state.goal,
@@ -158,6 +166,11 @@ class AgentRuntime:
                     "step": state.step,
                     "obs": f"ERROR: decide 失败: {exc}",
                 })
+                self._emit(
+                    "error",
+                    {"stage": "decide", "message": f"decide 失败: {exc}"},
+                    step=state.step,
+                )
                 break
             if not isinstance(decision, dict):
                 decision = {}
@@ -181,8 +194,30 @@ class AgentRuntime:
                 same_counts[fingerprint] = same_counts.get(fingerprint, 0) + 1
                 if not tool_name:
                     obs = "ERROR: action=tool 但缺少 tool 字段"
+                    self._emit(
+                        "error", {"stage": "tool", "message": obs},
+                        step=state.step,
+                    )
                 else:
+                    self._emit(
+                        "tool_call",
+                        {
+                            "tool": tool_name,
+                            "args": args,
+                            "thought": decision.get("thought", ""),
+                        },
+                        step=state.step,
+                    )
                     obs = await self.registry.call(tool_name, args)
+                    self._emit(
+                        "tool_result",
+                        {
+                            "tool": tool_name,
+                            "ok": not str(obs).startswith("ERROR:"),
+                            "obs": str(obs)[:1000],
+                        },
+                        step=state.step,
+                    )
                 state.trace.append({
                     "type": "step",
                     "step": state.step,
@@ -204,10 +239,19 @@ class AgentRuntime:
                         "tool": tool_name,
                         "args": args,
                     })
+                    self._emit(
+                        "error",
+                        {"stage": "no_progress", "message": "连续重复相同工具调用"},
+                        step=state.step,
+                    )
                     break
                 continue
 
             obs = f"ERROR: 未知 action {action!r}，只能是 'tool' 或 'finish'"
+            self._emit(
+                "error", {"stage": "decision", "message": obs},
+                step=state.step,
+            )
             state.trace.append({
                 "type": "step",
                 "step": state.step,

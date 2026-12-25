@@ -1,6 +1,7 @@
 """FastAPI HTTP service and static chat UI for interview_agent."""
 import asyncio
 import json
+import uuid
 from pathlib import Path
 from typing import Literal
 
@@ -9,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from agent_runtime.events import EventBus, encode_sse
 from agent_runtime.observability import (
     get_session_id,
     get_trace_id,
@@ -20,8 +22,23 @@ from agent_runtime.observability import (
 )
 
 from .agent import answer
+from .sessions import SessionMemoryStore
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+_sessions = SessionMemoryStore()
+
+
+def reset_sessions() -> None:
+    """测试/本地清空进程内会话记忆。"""
+    _sessions.clear()
+
+
+def _prepare_session(req: "AgentChatIn"):
+    raw_session_id = (req.session_id or get_session_id() or "").strip()
+    session_id = raw_session_id or f"sess_{uuid.uuid4().hex[:16]}"
+    seed_history = [item.model_dump() for item in req.history]
+    memory = _sessions.get_or_create(session_id, seed_messages=seed_history)
+    return session_id, seed_history, memory
 
 
 class ChatMessage(BaseModel):
@@ -70,6 +87,7 @@ class AgentChatOut(BaseModel):
     route: str
     trace: list[dict]
     trace_id: str = ""
+    session_id: str = ""
 
 
 def create_app() -> FastAPI:
@@ -133,8 +151,9 @@ def create_app() -> FastAPI:
     @app.post("/agent/chat", response_model=AgentChatOut, tags=["agent"])
     async def agent_chat(req: AgentChatIn):
         trace_id = get_trace_id() or new_trace_id()
+        session_id, seed_history, session_memory = _prepare_session(req)
         with trace_identity(
-            req.session_id or get_session_id(),
+            session_id,
             req.user_id or get_user_id(),
         ):
             with trace_span(
@@ -143,20 +162,22 @@ def create_app() -> FastAPI:
                 component="interview_agent",
                 input={"question": req.question, "mode": req.mode,
                        "top_k": req.top_k, "history_len": len(req.history)},
-                attrs={"mode": req.mode, "session_id": req.session_id,
-                       "user_id": req.user_id},
+                attrs={"mode": req.mode, "session_id": session_id,
+                       "user_id": req.user_id,
+                       "has_session_memory": True},
             ) as span:
                 result = await answer(
                     req.question,
                     req.jwt_token,
                     top_k=req.top_k,
-                    history=[item.model_dump() for item in req.history],
+                    history=seed_history,
                     mode=req.mode,
                     role=req.role,
                     resume=req.resume,
                     job_description=req.job_description,
-                    session_id=req.session_id,
+                    session_id=session_id,
                     user_id=req.user_id,
+                    session_memory=session_memory,
                 )
                 span.output = {
                     "answer": result.answer,
@@ -166,6 +187,7 @@ def create_app() -> FastAPI:
                     "refused": result.refused,
                     "attempts": result.attempts,
                     "trace_id": result.trace_id,
+                    "session_id": session_id,
                 }
                 span.attrs.update({
                     "route": result.route,
@@ -183,7 +205,95 @@ def create_app() -> FastAPI:
                     route=result.route,
                     trace=result.trace,
                     trace_id=result.trace_id or trace_id,
+                    session_id=session_id,
                 )
+
+    @app.post("/agent/chat/stream", tags=["agent"])
+    async def agent_chat_stream(req: AgentChatIn):
+        """SSE 版 /agent/chat：推送 thinking/tool_call/tool_result/final 事件。"""
+        trace_id = get_trace_id() or new_trace_id()
+        session_id, seed_history, session_memory = _prepare_session(req)
+        user_id = req.user_id or get_user_id()
+        bus = EventBus()
+        queue = bus.subscribe()
+
+        async def produce() -> None:
+            with trace_context(trace_id, session_id=session_id, user_id=user_id):
+                with trace_identity(session_id, user_id):
+                    with trace_span(
+                        "agent.chat.stream",
+                        kind="http",
+                        component="interview_agent",
+                        input={"question": req.question, "mode": req.mode,
+                               "top_k": req.top_k, "history_len": len(req.history)},
+                        attrs={"mode": req.mode, "session_id": session_id,
+                               "user_id": req.user_id,
+                               "has_session_memory": True},
+                    ) as span:
+                        try:
+                            result = await answer(
+                                req.question,
+                                req.jwt_token,
+                                top_k=req.top_k,
+                                history=seed_history,
+                                mode=req.mode,
+                                role=req.role,
+                                resume=req.resume,
+                                job_description=req.job_description,
+                                session_id=session_id,
+                                user_id=req.user_id,
+                                session_memory=session_memory,
+                                event_bus=bus,
+                            )
+                            span.output = {
+                                "answer": result.answer,
+                                "citations": result.citations,
+                                "route": result.route,
+                                "refused": result.refused,
+                                "attempts": result.attempts,
+                                "trace_id": result.trace_id,
+                                "session_id": session_id,
+                            }
+                            span.attrs.update({
+                                "route": result.route,
+                                "refused": result.refused,
+                                "attempts": result.attempts,
+                                "stop_reason": result.stop_reason,
+                            })
+                        except Exception as exc:
+                            span.fail(f"{type(exc).__name__}: {exc}")
+                            bus.publish("error", {
+                                "stage": "stream",
+                                "message": f"{type(exc).__name__}: {exc}",
+                            })
+                        finally:
+                            bus.close()
+
+        async def event_stream():
+            task = asyncio.create_task(produce())
+            try:
+                while True:
+                    event = await queue.get()
+                    if event is None:
+                        break
+                    yield encode_sse(event)
+                await task
+            except asyncio.CancelledError:
+                task.cancel()
+                raise
+            finally:
+                bus.unsubscribe(queue)
+                if not task.done():
+                    task.cancel()
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     return app
 

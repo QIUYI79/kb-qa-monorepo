@@ -1,8 +1,29 @@
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 
 from agent_runtime import AgentResult
 from interview_agent import server
+
+
+def _parse_sse(text: str):
+    events = []
+    for block in text.strip().split("\n\n"):
+        if not block.strip():
+            continue
+        lines = block.splitlines()
+        name = next((ln[7:] for ln in lines if ln.startswith("event: ")), "")
+        data = "\n".join(ln[6:] for ln in lines if ln.startswith("data: "))
+        events.append((name, json.loads(data)))
+    return events
+
+
+@pytest.fixture(autouse=True)
+def _clean_sessions():
+    server.reset_sessions()
+    yield
+    server.reset_sessions()
 
 
 def test_health_and_chat_page():
@@ -87,3 +108,159 @@ def test_agent_chat_rejects_blank_or_punctuation_only_question(bad_question):
         json={"question": bad_question, "jwt_token": "jwt-token"},
     )
     assert response.status_code == 422
+
+
+def test_agent_chat_reuses_server_session_memory(monkeypatch):
+    captured = []
+    memories = []
+
+    async def fake_answer(question, token, **kwargs):
+        memory = kwargs["session_memory"]
+        memories.append(memory)
+        captured.append({
+            "question": question,
+            "session_id": kwargs["session_id"],
+            "history": [m["content"] for m in memory.to_messages()],
+        })
+        memory.append("user", question)
+        memory.append("assistant", f"回答:{question}")
+        return AgentResult(
+            answer=f"回答:{question}",
+            citations=[],
+            bad_citations=[],
+            sources=[],
+            trace=[],
+            attempts=1,
+            refused=False,
+            route="agent",
+        )
+
+    monkeypatch.setattr(server, "answer", fake_answer)
+    client = TestClient(server.app)
+
+    first = client.post(
+        "/agent/chat",
+        json={
+            "question": "第一轮",
+            "jwt_token": "jwt-token",
+            "history": [
+                {"role": "user", "content": "更早的问题"},
+                {"role": "assistant", "content": "更早的回答"},
+            ],
+        },
+    )
+    assert first.status_code == 200, first.text
+    session_id = first.json()["session_id"]
+    assert session_id.startswith("sess_")
+
+    second = client.post(
+        "/agent/chat",
+        json={"question": "第二轮", "jwt_token": "jwt-token", "session_id": session_id},
+    )
+    assert second.status_code == 200, second.text
+    assert second.json()["session_id"] == session_id
+
+    assert captured[0]["session_id"] == session_id
+    assert captured[0]["history"] == ["更早的问题", "更早的回答"]
+    assert captured[1]["history"] == [
+        "更早的问题", "更早的回答", "第一轮", "回答:第一轮",
+    ]
+    assert memories[0] is memories[1]
+
+    other = client.post(
+        "/agent/chat",
+        json={"question": "另一个会话", "jwt_token": "jwt-token", "session_id": "s-other"},
+    )
+    assert other.status_code == 200
+    assert captured[2]["history"] == []
+    assert memories[2] is not memories[0]
+
+
+def test_agent_chat_stream_pushes_events_in_order(monkeypatch):
+    captured = {}
+
+    async def fake_answer(question, token, **kwargs):
+        captured.update({"question": question, "token": token, **kwargs})
+        bus = kwargs["event_bus"]
+        assert bus is not None
+        bus.publish("thinking", {"stage": "decide"}, step=1)
+        bus.publish("tool_call", {"tool": "retrieve", "args": {"question": "CORS"}}, step=1)
+        bus.publish("tool_result", {"tool": "retrieve", "ok": True, "obs": "CORS content"}, step=1)
+        bus.publish("thinking", {"stage": "decide"}, step=2)
+        bus.publish("final", {
+            "answer": "CORS 是跨域资源共享。[1]",
+            "citations": [1],
+            "bad_citations": [],
+            "sources": [{"chunk_id": "1:10:0", "score": 0.25}],
+            "attempts": 1,
+            "refused": False,
+            "route": "agent",
+            "stop_reason": "finished",
+            "trace_id": "tr_test",
+            "session_id": kwargs["session_id"],
+            "trace": [{"type": "step", "step": 1, "tool": "retrieve"}],
+        })
+        return AgentResult(
+            answer="CORS 是跨域资源共享。[1]",
+            citations=[1],
+            bad_citations=[],
+            sources=[{"chunk_id": "1:10:0", "score": 0.25}],
+            trace=[{"type": "step", "step": 1, "tool": "retrieve"}],
+            attempts=1,
+            refused=False,
+            route="agent",
+        )
+
+    monkeypatch.setattr(server, "answer", fake_answer)
+    client = TestClient(server.app)
+    response = client.post(
+        "/agent/chat/stream",
+        json={
+            "question": "CORS 是什么",
+            "jwt_token": "jwt-token",
+            "mode": "qa",
+            "session_id": "sess_stream_test",
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("text/event-stream")
+    events = _parse_sse(response.text)
+    assert [name for name, _ in events] == [
+        "thinking", "tool_call", "tool_result", "thinking", "final",
+    ]
+    assert events[1][1]["data"]["tool"] == "retrieve"
+    assert events[2][1]["data"]["ok"] is True
+    assert events[-1][1]["data"]["answer"] == "CORS 是跨域资源共享。[1]"
+    assert events[-1][1]["data"]["session_id"] == "sess_stream_test"
+    assert captured["event_bus"].closed
+    assert captured["session_id"] == "sess_stream_test"
+    # Stream endpoint shares the same server-side SessionMemory.
+    assert captured["session_memory"].to_messages() == []
+
+
+def test_agent_chat_stream_emits_error_event(monkeypatch):
+    async def boom(*args, **kwargs):
+        raise RuntimeError("model timeout")
+
+    monkeypatch.setattr(server, "answer", boom)
+    client = TestClient(server.app)
+    response = client.post(
+        "/agent/chat/stream",
+        json={"question": "CORS 是什么", "jwt_token": "jwt-token"},
+    )
+    assert response.status_code == 200
+    events = _parse_sse(response.text)
+    assert [name for name, _ in events] == ["error"]
+    assert events[0][1]["data"]["stage"] == "stream"
+    assert "model timeout" in events[0][1]["data"]["message"]
+
+
+def test_agent_chat_stream_validates_body():
+    client = TestClient(server.app)
+    response = client.post("/agent/chat/stream", json={"question": "你好"})
+    assert response.status_code == 422
+
+
+def test_chat_page_uses_stream_endpoint():
+    page = TestClient(server.app).get("/")
+    assert "/agent/chat/stream" in page.text
