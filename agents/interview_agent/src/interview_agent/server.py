@@ -1,6 +1,7 @@
 """FastAPI HTTP service and static chat UI for interview_agent."""
 import asyncio
 import json
+import logging
 import uuid
 from pathlib import Path
 from typing import Literal
@@ -23,15 +24,24 @@ from agent_runtime.observability import (
 
 from .agent import answer
 from .clarify import detect_clarification
-from .sessions import SessionMemoryStore
+from .sessions import build_session_store
 
+log = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-_sessions = SessionMemoryStore()
+_sessions = build_session_store()
 
 
 def reset_sessions() -> None:
-    """测试/本地清空进程内会话记忆。"""
+    """测试/本地清空当前会话存储（Redis 模式只删本应用前缀下的 key）。"""
     _sessions.clear()
+
+
+def _persist_session(session_id: str, memory) -> None:
+    """回答结束后落一次会话记忆；存储失败不阻断本轮响应。"""
+    try:
+        _sessions.save(session_id, memory)
+    except Exception as exc:  # noqa: BLE001 - 会话持久化不阻断对话
+        log.warning("保存会话记忆失败（不影响本轮响应）: %s", type(exc).__name__)
 
 
 def _prepare_session(req: "AgentChatIn"):
@@ -213,6 +223,7 @@ def create_app() -> FastAPI:
                     user_id=req.user_id,
                     session_memory=session_memory,
                 )
+                _persist_session(session_id, session_memory)
                 span.output = {
                     "answer": result.answer,
                     "citations": result.citations,
@@ -314,6 +325,7 @@ def create_app() -> FastAPI:
                                 session_memory=session_memory,
                                 event_bus=bus,
                             )
+                            _persist_session(session_id, session_memory)
                             span.output = {
                                 "answer": result.answer,
                                 "citations": result.citations,

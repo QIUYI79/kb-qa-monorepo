@@ -371,7 +371,7 @@ data: {"type":"done","answer":"CORS 是跨域资源共享。[1]","citations":[1]
 
 - `mode=qa`：知识问答，简单问题走 `/api/v1/rag/answer` fast path，复杂/多轮问题走 Agent 循环，要求引用校验。
 - `mode=mock`：模拟面试，注入面试官指令，可调用 `pick_question` / `score_answer` 工具，不强制检索引用。
-- 会话记忆：服务端按 `session_id` 维护 `SessionMemory`（进程内，LRU 上限 256）；首次请求用请求体 `history` 初始化，之后同一 `session_id` 的后续轮次由服务端记忆提供 history，响应会回传 `session_id`。前端把 `session_id` 存在 `sessionStorage`，「清空对话」会开启新 session。进程内存储只适用于单实例 Demo，重启丢失。
+- 会话记忆：服务端按 `session_id` 维护 `SessionMemory`（默认进程内 LRU 上限 256；配置 `SESSION_REDIS_URL` 后存 Redis，TTL 默认 1800 秒，Redis 故障回退进程内）；首次请求用请求体 `history` 初始化，之后同一 `session_id` 的后续轮次由服务端记忆提供 history，响应会回传 `session_id`。前端把 `session_id` 存在 `sessionStorage`，「清空对话」会开启新 session。进程内模式重启丢失；Redis 模式可跨重启读取，但回退期间只保留在本进程。
 - MCP：默认走 HTTP retrieve；设置 `MCP_ENABLED=1` 时，`run_rag_agent` 先调用 kb-qa `/api/auth/me` 解析 JWT 对应 `tenant_id`，再开启 stdio MCP session 用 `retrieve` 工具替换 HTTP 检索；取不到 tenant 或 MCP 启动失败会记录 warning 并回退 HTTP。
 
 ### `POST /agent/chat/stream`（SSE，Interview Agent 服务，8001）
@@ -454,6 +454,16 @@ data: {"type":"final","step":0,"data":{"answer":"...","session_id":"sess_...", .
   4089.4ms，`events=start + token×多个 + done`，`citations=[2,3]`、`bad_citations=[]`。
   这是单次请求且包含检索耗时，不作为稳定 SLA；实测还暴露并修复了 sync `stream_chat`
   的 trace ContextVar 跨线程 reset 问题。
+
+## 数据存储与一致性（第十章）
+
+- **会话存储（Redis + TTL，失败回退内存）**：`agents/interview_agent/src/interview_agent/sessions.py` 的 `SessionMemoryStore` 支持 Redis 后端。`SESSION_REDIS_URL` 留空时使用进程内 LRU（`SESSION_MAX_ITEMS` 默认 256）；配置后 key 为 `interview_agent:session:<session_id>`，存 messages / summary / 压缩上限的 JSON，TTL 由 `SESSION_TTL_SECONDS` 控制（默认 1800 秒，读取和保存都会续期）。`POST /agent/chat` 和 `POST /agent/chat/stream` 在回答结束后显式调用 `save()`。
+- **Redis 故障回退**：读写 Redis 抛异常时记录 warning 并回退进程内 LRU（30 秒冷却后再尝试），聊天请求不因会话存储不可用而失败；`clear()` 只删本应用前缀下的 key。
+- **实测与测试**：fake Redis 单测覆盖 TTL 设置/续期/过期、重建 store 实例后读取、摘要与压缩上限序列化、Redis 中途/启动即故障回退、环境变量构造；另用本机真实 Redis 验证 `ttl_after_save=30`、重建 store 后还原 `["第一轮", "回答:第一轮"]`、清空后残留 key=0、1 秒 TTL 过期后 `get=None`。
+- **边界**：同一 session 并发写没有分布式锁/版本号，按最后写入覆盖；回退期间的会话只在本进程，Redis 恢复后不会自动回填；Redis 存的是短期会话记忆，不是 `LongTermMemory`，也未实现跨实例会话迁移。
+- **状态持久化（HITL，独立模块）**：`packages/agent_runtime/src/agent_runtime/hitl.py` 使用 LangGraph `SqliteSaver` 检查点；`test_refund_pauses_before_execution_and_resumes_after_restart` 覆盖关闭连接并重新打开同一个 SQLite 文件后 `Command(resume=...)` 继续执行，未人工确认前不执行。演示命令 `.\.venv\Scripts\python.exe scripts\hitl_refund_demo.py --decision approve` 输出 `paused_status=pending_review` → `decision=approve` → `final_status=done`，audit `prepare:ok -> human_review:approved -> execute:ok`。HITL 仍未接面试主链路，不宣称业务工作流已接 SQLite 快照。
+- **文档删除与检索一致性（硬删）**：`DELETE /api/documents/{doc_id}` 顺序仍是 向量 → task/document 行 → 磁盘文件，删除后调用 `invalidate_retrieval_cache()`。`services/kb-qa/tests/test_delete_consistency.py` 用真实路由 + 临时 SQLite/Chroma 回归：删除前 `/api/v1/retrieve` 返回 `1:{doc_id}:0`，删除后同一问题返回 `hits=[]`（即使删除前结果已经进入缓存），文件和数据库行也一并删除。
+- **删除边界**：这是硬删，不是软删除，也没有跨 Chroma/SQLite 的分布式事务。顺序上先删向量：若向量删除抛异常会在删 DB 前失败并返回 500，文档/文件还在，可重试；若向量删成功但 DB 提交失败，会留下有 DB 记录但无向量的孤儿文档，需要脚本或人工清理，不承诺双写原子性。
 
 ## 新增业务 Agent
 

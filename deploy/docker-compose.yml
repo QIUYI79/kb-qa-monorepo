@@ -59,9 +59,12 @@ services:
     environment:
       # 容器里的 127.0.0.1 是它自己，访问 kb-qa 必须写 compose 服务名
       KB_QA_BASE_URL: http://kb-qa-api:8000
+      SESSION_REDIS_URL: redis://redis:6379/0
     ports:
       - "8001:8001"
     depends_on:
+      redis:
+        condition: service_healthy
       kb-qa-api:
         condition: service_started
 
