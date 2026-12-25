@@ -82,7 +82,8 @@ flowchart TB
 | Plan-and-Execute | `planning.py` | ⚠️ 独立模块 | 先出计划再执行、失败重规划（4.3 对照实现） |
 | 状态机 / 槽位 | `workflow.py` `RefundWorkflow` | ⚠️ 独立模块 | 退款状态机示例（4.5） |
 | LangGraph 状态图 | `langgraph_flow.py` | ⚠️ 独立模块 | route → retrieve → grade → generate → verify → accept / refuse，rewrite 为唯一循环边（4.6 对照） |
-| HITL 中断恢复 | `hitl.py` | ⚠️ 独立模块 | LangGraph + SqliteSaver：`interrupt()` 暂停，`Command(resume=...)` 从断点继续（4.7） |
+| HITL 中断恢复 | `hitl.py` + `scripts/hitl_refund_demo.py` | ⚠️ 独立模块 | LangGraph + SqliteSaver：`interrupt()` 暂停，`Command(resume=...)` 从断点继续（4.7）；`scripts/hitl_refund_demo.py --decision approve/reject` 演示退款暂停 → 人工确认 → 执行/拒绝，不接主链路 |
+| 安全与权限 | `agent_runtime/security.py` + kb-qa `prompt_guard.py` / `redact.py` | ✅ 主链路 | 中英文规则扫描用户问题与简历/JD 等不可信字段；检索片段清理指令样式句并包 `<knowledge_data>`、问题包 `<user_input>`，system 声明分隔区是数据不是命令；命中写 `security.input_check` / `security.retrieved_content` trace 告警；trace、`llm_calls.jsonl`、错误信息脱敏；租户只从 JWT 推导、工具 schema 无 tenant。规则基线不是完整安全边界 |
 | 消息总线 / SSE | `events.py` + `runtime.py` + `runner.py` + `interview_agent/server.py` | ✅ 主链路（SSE 端点） | 最小进程内 `EventBus`（不是 Kafka/RabbitMQ）：`AgentRuntime` 发 `thinking / tool_call / tool_result / error`，`run_rag_agent` 发 `final`；`POST /agent/chat/stream` 以 SSE 推送，聊天页读取并展示「正在思考 / 调用工具 / 工具返回」；原 `/agent/chat` JSON 不变。是步骤事件流，不是逐 token |
 
 ---
@@ -121,7 +122,8 @@ flowchart TB
 - 服务端会话记忆：`SessionMemoryStore` 按 `session_id` 复用 `SessionMemory`，HTTP 服务已生效；多轮不再依赖前端每次传全量 history
 - MCP 主链路可开关：`MCP_ENABLED=1` 时先查 `/api/auth/me` 取 tenant，再走 stdio MCP retrieve，失败回退 HTTP（默认关闭）
 - 最小进程内 `EventBus` + `/agent/chat/stream` SSE：推 `thinking / tool_call / tool_result / final`，前端展示步骤状态
-- LangGraph 状态图 / HITL / Plan-and-Execute「有实现、有单测」——如实补一句「独立模块，没接主链路」
+- 安全与权限：输入/检索双路 Prompt 注入检测 + 不可信数据分隔区 + 检索句隔离，命中写 trace 告警；租户只从 JWT 推导（无 tenant 503 fail-closed）；trace / 成本日志 / 错误信息密钥脱敏
+- LangGraph 状态图 / HITL / Plan-and-Execute「有实现、有单测」——如实补一句「独立模块，没接主链路」；HITL 另有独立退款演示脚本
 
 **不能说**
 
@@ -129,6 +131,7 @@ flowchart TB
 - ❌「前端已经逐 token 流式输出」——`/agent/chat/stream` 推的是步骤事件，最终答案在 `final` 一次性返回；`stream_chat` 的 token 流只是库层实验
 - ❌「所有第四章能力都接进了业务链路」——`LongTermMemory`、规划、状态机、状态图、HITL 仍未接主链路；MCP 是开关、默认走 HTTP
 - ❌「多 Agent 编排」——这是单 Agent + 工具
+- ❌「Prompt 注入已经 100% 防住」——只做了规则检测 + 分隔区 + 句子隔离，是确定性基线，不是完整安全边界，未接独立分类器
 - ❌「本地模型私有化推理」——LLM 走的是云端 API
 
 ---
@@ -165,6 +168,7 @@ flowchart TB
 | MCP 接了吗？ | 接了，开关式：写了 stdio MCP client 和 kb-qa 的 MCP server；`MCP_ENABLED=1` 时 runner 先调 `/api/auth/me` 从 JWT 取 tenant，再用 MCP retrieve 替换 HTTP retrieve；取不到 tenant 或启动失败回退 HTTP 并记 warning；默认关闭，单测覆盖 MCP 路径、环境变量触发、两种回退 |
 | 消息总线有吗？ | 有最小进程内 `EventBus`，不是 Kafka/RabbitMQ：`AgentRuntime` 发 `thinking / tool_call / tool_result / error`，`run_rag_agent` 发 `final`；`/agent/chat/stream` 用 SSE 推给前端，聊天页展示「正在思考 / 调用工具 / 工具返回」状态；最终答案在 `final` 一次性返回，不是逐 token |
 | 评测怎么做的？ | 45 题冻结集（fact / multi / colloquial / refuse / boundary），sha256 固化，一条命令出完成率、时延、token、费用、bad case 分类；baseline 与 prompt-strict 做过 A/B，结论是完成率没提升，默认保留 baseline |
+| Prompt 注入怎么防的？ | 两层：输入先用中英文规则扫用户问题 + 简历/JD 等不可信字段，命中写 `security.input_check` 告警；检索片段按句把“忽略以上规则/输出系统提示词”等指令样式句替换为 `[已隔离可疑指令]`，正常事实保留，再包进 `<knowledge_data>`，问题包进 `<user_input>`，system 声明分隔区内是数据不是命令。命中写 `security.retrieved_content` span。边界是规则基线，不吹 100% 防住 |
 
 ---
 
@@ -173,5 +177,6 @@ flowchart TB
 1. **挂记忆（已做）**：`server.py` 按 `session_id` 创建/复用 `SessionMemory` 传进 `answer()`；首次用请求 history 初始化，响应回传 `session_id`，前端 `sessionStorage` 持久化；清空对话换新 session。`LongTermMemory` 仍未接 HTTP。
 2. **挂 MCP（已做，开关）**：`MCP_ENABLED=1` 时 runner 先查 `/api/auth/me` 取 `tenant_id`，再用 `mcp_tools` 的 retrieve 替换 HTTP retrieve；取不到 tenant / 启动失败回退 HTTP 并记 warning；默认关闭。
 3. **消息总线 + SSE（已做）**：`agent_runtime/events.py` 最小进程内 `EventBus`；runtime/runner 发 `thinking / tool_call / tool_result / error / final`；`POST /agent/chat/stream` 以 SSE 推送；聊天页接入。它是步骤事件流，不是逐 token，也不是分布式消息队列。
+4. **第八章安全与权限（已做）**：`agent_runtime/security.py` + kb-qa `prompt_guard.py` / `redact.py`；直接/间接注入检测写 trace span，检索片段清理并包数据区；日志/trace 脱敏；租户 JWT fail-closed 与越权回归测试；`scripts/hitl_refund_demo.py` 独立演示退款人工确认（不接主链路）。
 
 > 第 6 章及以后在这三项之上继续；尚未接入主链路的仍是 `LongTermMemory`、Plan-and-Execute、`RefundWorkflow`、LangGraph、HITL。

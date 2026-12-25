@@ -9,6 +9,7 @@ import httpx
 
 from .config import get_env
 from .observability import trace_headers, trace_span
+from .security import redact_secrets
 
 
 class KbqaClient:
@@ -44,7 +45,7 @@ class KbqaClient:
             headers = {**self._headers, **trace_headers()}
             resp = await self._client.post(path, json=payload, headers=headers)
             if resp.status_code != 200:
-                detail = resp.text[:300]
+                detail = redact_secrets(resp.text[:300])
                 msg = f"kb-qa {path} 请求失败 {resp.status_code}: {detail}"
                 span.fail(msg)
                 span.attrs["status_code"] = resp.status_code
@@ -70,7 +71,7 @@ class KbqaClient:
             headers = {**self._headers, **trace_headers()}
             resp = await self._client.get(path, headers=headers)
             if resp.status_code != 200:
-                detail = resp.text[:300]
+                detail = redact_secrets(resp.text[:300])
                 msg = f"kb-qa {path} 请求失败 {resp.status_code}: {detail}"
                 span.fail(msg)
                 span.attrs["status_code"] = resp.status_code

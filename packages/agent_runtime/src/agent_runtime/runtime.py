@@ -16,6 +16,7 @@ from .errors import (
 )
 from .events import EventBus
 from .observability import trace_span
+from .security import redact_secrets
 
 log = logging.getLogger(__name__)
 
@@ -128,10 +129,11 @@ class ToolRegistry:
                 msg = f"ERROR: 工具 {name} 超时({timeout}s) [{RETRYABLE}]"
                 return _fail(msg, RETRYABLE)
             except Exception as exc:
+                safe_exc = redact_secrets(exc)
                 category = classify_error(exc)
                 log.warning("工具 %s 执行失败 category=%s: %s",
-                            name, category, exc)
-                msg = f"ERROR: 工具 {name} 失败: {exc} [{category}]"
+                            name, category, safe_exc)
+                msg = f"ERROR: 工具 {name} 失败: {safe_exc} [{category}]"
                 span.attrs["exception_type"] = type(exc).__name__
                 return _fail(msg, category)
 
@@ -178,6 +180,7 @@ class AgentRuntime:
                     history=state.history,
                 )
             except Exception as exc:
+                safe_exc = redact_secrets(exc)
                 log.exception("decide 执行失败")
                 category = classify_error(exc)
                 state.answer = "抱歉，本次决策失败，未能得到可靠依据。请稍后重试，或补充资料后换一种问法。"
@@ -187,11 +190,11 @@ class AgentRuntime:
                     "type": "error",
                     "step": state.step,
                     "error_category": category,
-                    "obs": f"ERROR: decide 失败: {exc} [{category}]",
+                    "obs": f"ERROR: decide 失败: {safe_exc} [{category}]",
                 })
                 self._emit(
                     "error",
-                    {"stage": "decide", "message": f"decide 失败: {exc}"},
+                    {"stage": "decide", "message": f"decide 失败: {safe_exc}"},
                     step=state.step,
                 )
                 break
