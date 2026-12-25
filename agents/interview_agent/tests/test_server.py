@@ -264,3 +264,82 @@ def test_agent_chat_stream_validates_body():
 def test_chat_page_uses_stream_endpoint():
     page = TestClient(server.app).get("/")
     assert "/agent/chat/stream" in page.text
+
+
+def test_agent_chat_returns_clarify_without_calling_answer(monkeypatch):
+    async def should_not_call(*args, **kwargs):
+        raise AssertionError("clarify 分支不应调用 answer/LLM")
+
+    monkeypatch.setattr(server, "answer", should_not_call)
+    client = TestClient(server.app)
+    response = client.post(
+        "/agent/chat",
+        json={"question": "帮我准备一下", "jwt_token": "jwt-token", "mode": "qa"},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["route"] == "clarify"
+    assert body["needs_clarification"] is True
+    assert body["attempts"] == 0
+    assert "目标岗位" in body["answer"]
+    assert body["session_id"].startswith("sess_")
+
+
+def test_agent_chat_mock_with_role_is_not_intercepted(monkeypatch):
+    called = {}
+
+    async def fake_answer(question, token, **kwargs):
+        called["question"] = question
+        return AgentResult(
+            answer="第一题：请介绍 ReAct 流程。",
+            citations=[],
+            bad_citations=[],
+            sources=[],
+            trace=[],
+            attempts=1,
+            refused=False,
+            route="agent",
+        )
+
+    monkeypatch.setattr(server, "answer", fake_answer)
+    client = TestClient(server.app)
+    response = client.post(
+        "/agent/chat",
+        json={
+            "question": "开始面试吧",
+            "jwt_token": "jwt-token",
+            "mode": "mock",
+            "role": "AI 应用开发实习",
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["route"] == "agent"
+    assert body["needs_clarification"] is False
+    assert called["question"] == "开始面试吧"
+
+
+def test_agent_chat_stream_clarify_emits_thinking_and_final(monkeypatch):
+    async def should_not_call(*args, **kwargs):
+        raise AssertionError("clarify 分支不应调用 answer/LLM")
+
+    monkeypatch.setattr(server, "answer", should_not_call)
+    client = TestClient(server.app)
+    response = client.post(
+        "/agent/chat/stream",
+        json={
+            "question": "开始面试吧",
+            "jwt_token": "jwt-token",
+            "mode": "mock",
+            "session_id": "sess_clarify",
+        },
+    )
+    assert response.status_code == 200, response.text
+    events = _parse_sse(response.text)
+    assert [name for name, _ in events] == ["thinking", "final"]
+    assert events[0][1]["data"]["stage"] == "clarify"
+    final = events[-1][1]["data"]
+    assert final["route"] == "clarify"
+    assert final["needs_clarification"] is True
+    assert "目标岗位" in final["answer"]
+    assert final["session_id"] == "sess_clarify"
