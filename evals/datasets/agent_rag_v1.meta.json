@@ -1,0 +1,29 @@
+{
+  "version": "v1",
+  "file": "agent_rag_v1.jsonl",
+  "count": 45,
+  "sha256": "1f9bf4279167d9a572403909ea6ad693ef6c7d6a3d51aaae53de96607a3367c2",
+  "created_at": "2026-12-25T14:33:27+08:00",
+  "frozen": true,
+  "freeze_rule": "v1 is frozen: only add new versions (v2...), never edit questions or grading keywords in place",
+  "categories": {
+    "fact": 16,
+    "multi": 8,
+    "colloquial": 8,
+    "refuse": 8,
+    "boundary": 5
+  },
+  "rubric": {
+    "answer": "not refused, no bad citations, citations non-empty, keyword coverage >= 0.6",
+    "refuse": "response.refused is true or answer is a refusal phrase; bad citations must be empty",
+    "failure_taxonomy": [
+      "retrieval_miss",
+      "wrong_tool",
+      "missing_step",
+      "format_error",
+      "false_refusal",
+      "answer_mismatch",
+      "http_error"
+    ]
+  }
+}

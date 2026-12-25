@@ -6,7 +6,7 @@ requires-python = ">=3.12"
 dependencies = []
 
 [tool.pytest.ini_options]
-testpaths = ["tests/contract", "packages/agent_runtime/tests", "agents/interview_agent/tests"]
+testpaths = ["tests/contract", "packages/agent_runtime/tests", "agents/interview_agent/tests", "evals/tests"]
 markers = ["e2e: requires a running kb-qa HTTP service"]
 addopts = "-ra"
 

@@ -26,6 +26,9 @@ services/kb-qa/_ask.py
 services/kb-qa/_check_parser.py
 services/kb-qa/_ingest_to_chroma.py
 
+# eval run outputs are generated locally (verified snapshots live in docs/eval/ch5)
+evals/runs/
+
 # IDE
 .idea/
 .vscode/
