@@ -7,6 +7,7 @@ import time
 import httpx
 
 from app.config import get_api_key, get_env
+from app.core.trace import trace_span
 from app.services.llm_call_log import log_llm_call
 
 log = logging.getLogger(__name__)
@@ -16,6 +17,18 @@ _SYSTEM = (
     "资料中没有的信息，直接回答“资料中未提及”，不要编造。"
     "回答时必须在每个结论后用 [1] [2] 这样的编号标注依据。"
 )
+
+# A/B 的 strict 版本：更强调拒答时不要带无关引用，回答更短。
+_SYSTEM_STRICT = (
+    "你是企业知识库问答助手。只能依据用户提供的资料回答；"
+    "资料中没有的信息，直接回答“资料中未提及”，不要编造，也不要标注任何引用编号。"
+    "资料中有答案时，简明分点回答，并在每个结论后用 [1] [2] 这样的编号标注依据，"
+    "编号只能来自上面资料；不要输出资料之外的推测。"
+)
+
+
+def _system_prompt() -> str:
+    return _SYSTEM_STRICT if get_env("PROMPT_VARIANT", "baseline") == "strict" else _SYSTEM
 
 _USER_TMPL = """资料：
 {context}
@@ -74,24 +87,51 @@ class ChatClient:
                 except ValueError:
                     log.warning("LLM_MAX_TOKENS=%r 不是整数，已忽略",
                                 default_max_tokens)
-        t0 = time.perf_counter()
-        resp = self._client.post(
-            f"{self._base_url}/chat/completions",
-            headers={"Authorization": f"Bearer {self._api_key}"},
-            json=payload,
-        )
-        latency_ms = (time.perf_counter() - t0) * 1000
-        if resp.status_code != 200:
-            log_llm_call(self._feature, self._model, None, latency_ms,
-                         ok=False, error=f"HTTP {resp.status_code}")
-            raise RuntimeError(f"LLM 请求失败 {resp.status_code}: {resp.text[:200]}")
-        data = resp.json()
-        choice = data["choices"][0]
-        log_llm_call(self._feature, self._model, data.get("usage"),
-                     latency_ms, ok=True)
-        if choice.get("finish_reason") == "length":
-            log.warning("回答被 max_tokens 截断（finish_reason=length），可能不完整")
-        return choice["message"]["content"]
+        with trace_span(
+            "llm.generate",
+            kind="llm",
+            component="kb-qa",
+            input={"feature": self._feature, "model": self._model,
+                   "temperature": payload.get("temperature"),
+                   "messages": messages},
+            attrs={"feature": self._feature, "model": self._model},
+        ) as span:
+            t0 = time.perf_counter()
+            resp = self._client.post(
+                f"{self._base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {self._api_key}"},
+                json=payload,
+            )
+            latency_ms = (time.perf_counter() - t0) * 1000
+            if resp.status_code != 200:
+                log_llm_call(self._feature, self._model, None, latency_ms,
+                             ok=False, error=f"HTTP {resp.status_code}")
+                msg = f"LLM 请求失败 {resp.status_code}: {resp.text[:200]}"
+                span.fail(msg)
+                span.attrs.update({"ok": False, "latency_ms": round(latency_ms, 1)})
+                raise RuntimeError(msg)
+            data = resp.json()
+            choice = data["choices"][0]
+            content = choice["message"]["content"]
+            usage = data.get("usage") or {}
+            log_llm_call(self._feature, self._model, data.get("usage"),
+                         latency_ms, ok=True)
+            if choice.get("finish_reason") == "length":
+                log.warning("回答被 max_tokens 截断（finish_reason=length），可能不完整")
+            span.output = {
+                "content": content,
+                "finish_reason": choice.get("finish_reason"),
+                "latency_ms": round(latency_ms, 1),
+            }
+            span.attrs.update({
+                "ok": True,
+                "latency_ms": round(latency_ms, 1),
+                "finish_reason": choice.get("finish_reason"),
+                "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+                "completion_tokens": int(usage.get("completion_tokens") or 0),
+                "total_tokens": int(usage.get("total_tokens") or 0),
+            })
+            return content
 
 
 def build_context(hits: list[dict]) -> str:
@@ -109,7 +149,7 @@ def build_context(hits: list[dict]) -> str:
 
 def build_messages(question: str, hits: list[dict]) -> list[dict]:
     return [
-        {"role": "system", "content": _SYSTEM},
+        {"role": "system", "content": _system_prompt()},
         *_FEW_SHOT,
         {"role": "user", "content": _USER_TMPL.format(
             context=build_context(hits), question=question)},

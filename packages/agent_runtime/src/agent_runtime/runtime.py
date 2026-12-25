@@ -7,6 +7,8 @@ from typing import Any, Awaitable, Callable
 
 from pydantic import BaseModel, ValidationError
 
+from .observability import trace_span
+
 log = logging.getLogger(__name__)
 
 MAX_OBS_CHARS = 4000
@@ -64,28 +66,52 @@ class ToolRegistry:
 
     async def call(self, name: str, args: dict,
                    timeout: float = DEFAULT_TIMEOUT) -> str:
-        tool = self._tools.get(name)
-        if tool is None:
-            return f"ERROR: 未知工具 {name}，可用: {self.names()}"
-        if not isinstance(args, dict):
-            return (f"ERROR: 参数必须是 JSON 对象，收到 "
-                    f"{type(args).__name__}")
-        if tool.args_model is not None:
+        with trace_span(
+            f"tool.{name}",
+            kind="tool",
+            component="agent_runtime",
+            input={"tool": name, "args": args},
+            attrs={"tool": name},
+        ) as span:
+            tool = self._tools.get(name)
+            if tool is None:
+                msg = f"ERROR: 未知工具 {name}，可用: {self.names()}"
+                span.fail(msg)
+                span.output = msg
+                return msg
+            if not isinstance(args, dict):
+                msg = (f"ERROR: 参数必须是 JSON 对象，收到 "
+                       f"{type(args).__name__}")
+                span.fail(msg)
+                span.output = msg
+                return msg
+            if tool.args_model is not None:
+                try:
+                    args = tool.args_model.model_validate(args).model_dump()
+                except ValidationError as exc:
+                    first = exc.errors()[0]
+                    loc = ".".join(str(part) for part in first.get("loc", ()))
+                    prefix = f"{loc}: " if loc else ""
+                    msg = f"ERROR: 参数校验失败: {prefix}{first.get('msg', '')}"
+                    span.fail(msg)
+                    span.output = msg
+                    return msg
             try:
-                args = tool.args_model.model_validate(args).model_dump()
-            except ValidationError as exc:
-                first = exc.errors()[0]
-                loc = ".".join(str(part) for part in first.get("loc", ()))
-                prefix = f"{loc}: " if loc else ""
-                return f"ERROR: 参数校验失败: {prefix}{first.get('msg', '')}"
-        try:
-            result = await asyncio.wait_for(tool.fn(**args), timeout=timeout)
-            return json.dumps(result, ensure_ascii=False, default=str)[:MAX_OBS_CHARS]
-        except asyncio.TimeoutError:
-            return f"ERROR: 工具 {name} 超时({timeout}s)"
-        except Exception as exc:
-            log.exception("工具 %s 执行失败", name)
-            return f"ERROR: 工具 {name} 失败: {exc}"
+                result = await asyncio.wait_for(tool.fn(**args), timeout=timeout)
+                obs = json.dumps(result, ensure_ascii=False, default=str)[:MAX_OBS_CHARS]
+                span.output = obs
+                return obs
+            except asyncio.TimeoutError:
+                msg = f"ERROR: 工具 {name} 超时({timeout}s)"
+                span.fail(msg)
+                span.output = msg
+                return msg
+            except Exception as exc:
+                log.exception("工具 %s 执行失败", name)
+                msg = f"ERROR: 工具 {name} 失败: {exc}"
+                span.fail(msg)
+                span.output = msg
+                return msg
 
 
 @dataclass

@@ -9,6 +9,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from agent_runtime.observability import (
+    get_session_id,
+    get_trace_id,
+    get_user_id,
+    new_trace_id,
+    trace_context,
+    trace_identity,
+    trace_span,
+)
+
 from .agent import answer
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -30,6 +40,8 @@ class AgentChatIn(BaseModel):
     role: str = Field(default="", max_length=120)
     resume: str = Field(default="", max_length=12000)
     job_description: str = Field(default="", max_length=12000)
+    session_id: str | None = Field(default=None, max_length=128)
+    user_id: str | None = Field(default=None, max_length=128)
 
     @field_validator("question")
     @classmethod
@@ -57,6 +69,7 @@ class AgentChatOut(BaseModel):
     refused: bool
     route: str
     trace: list[dict]
+    trace_id: str = ""
 
 
 def create_app() -> FastAPI:
@@ -70,6 +83,29 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def trace_middleware(request, call_next):
+        trace_id = request.headers.get("X-Trace-Id") or new_trace_id()
+        session_id = request.headers.get("X-Session-Id")
+        user_id = request.headers.get("X-User-Id")
+        with trace_context(trace_id, session_id=session_id, user_id=user_id):
+            with trace_span(
+                "http.request",
+                kind="http",
+                component="interview_agent",
+                input={"method": request.method, "path": request.url.path},
+                attrs={"method": request.method, "path": request.url.path},
+            ) as span:
+                try:
+                    response = await call_next(request)
+                except Exception as exc:
+                    span.fail(f"{type(exc).__name__}: {exc}")
+                    raise
+                span.attrs["status_code"] = response.status_code
+                span.output = {"status_code": response.status_code}
+                response.headers["X-Trace-Id"] = trace_id
+                return response
 
     @app.get("/health", tags=["meta"])
     def health():
@@ -96,26 +132,58 @@ def create_app() -> FastAPI:
 
     @app.post("/agent/chat", response_model=AgentChatOut, tags=["agent"])
     async def agent_chat(req: AgentChatIn):
-        result = await answer(
-            req.question,
-            req.jwt_token,
-            top_k=req.top_k,
-            history=[item.model_dump() for item in req.history],
-            mode=req.mode,
-            role=req.role,
-            resume=req.resume,
-            job_description=req.job_description,
-        )
-        return AgentChatOut(
-            answer=result.answer,
-            citations=result.citations,
-            bad_citations=result.bad_citations,
-            sources=result.sources,
-            attempts=result.attempts,
-            refused=result.refused,
-            route=result.route,
-            trace=result.trace,
-        )
+        trace_id = get_trace_id() or new_trace_id()
+        with trace_identity(
+            req.session_id or get_session_id(),
+            req.user_id or get_user_id(),
+        ):
+            with trace_span(
+                "agent.chat",
+                kind="http",
+                component="interview_agent",
+                input={"question": req.question, "mode": req.mode,
+                       "top_k": req.top_k, "history_len": len(req.history)},
+                attrs={"mode": req.mode, "session_id": req.session_id,
+                       "user_id": req.user_id},
+            ) as span:
+                result = await answer(
+                    req.question,
+                    req.jwt_token,
+                    top_k=req.top_k,
+                    history=[item.model_dump() for item in req.history],
+                    mode=req.mode,
+                    role=req.role,
+                    resume=req.resume,
+                    job_description=req.job_description,
+                    session_id=req.session_id,
+                    user_id=req.user_id,
+                )
+                span.output = {
+                    "answer": result.answer,
+                    "citations": result.citations,
+                    "bad_citations": result.bad_citations,
+                    "route": result.route,
+                    "refused": result.refused,
+                    "attempts": result.attempts,
+                    "trace_id": result.trace_id,
+                }
+                span.attrs.update({
+                    "route": result.route,
+                    "refused": result.refused,
+                    "attempts": result.attempts,
+                    "stop_reason": result.stop_reason,
+                })
+                return AgentChatOut(
+                    answer=result.answer,
+                    citations=result.citations,
+                    bad_citations=result.bad_citations,
+                    sources=result.sources,
+                    attempts=result.attempts,
+                    refused=result.refused,
+                    route=result.route,
+                    trace=result.trace,
+                    trace_id=result.trace_id or trace_id,
+                )
 
     return app
 

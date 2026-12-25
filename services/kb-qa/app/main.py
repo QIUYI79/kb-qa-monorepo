@@ -1,6 +1,7 @@
 """装配层：create_app 组装路由，只做装配不写业务。"""
 
 from app.api import auth, chat, kb, rag, task
+from app.core.trace import install_trace_middleware
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -17,6 +18,7 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    install_trace_middleware(app)
 
     @app.get("/health", tags=["meta"])
     def health():
