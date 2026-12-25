@@ -1,7 +1,12 @@
 """LLM 生成回答逻辑"""
 """generator: 检索片段 + 问题 → 带 [n] 引用的答案。"""
+import asyncio
+from collections.abc import AsyncIterator, Iterator
+import contextvars
+import json
 import logging
 import re
+import threading
 import time
 
 import httpx
@@ -89,10 +94,13 @@ class ChatClient:
         self._feature = feature
         self._client = http_client or httpx.Client(timeout=timeout)
 
-    def chat(self, messages: list[dict], **extra) -> str:
+    def _build_payload(self, messages: list[dict], extra: dict,
+                       *, stream: bool = False) -> dict:
         payload = {"model": self._model, "messages": messages,
                    "temperature": extra.pop("temperature", _default_temperature()),
                    **extra}
+        if stream:
+            payload["stream"] = True
         if "max_tokens" not in payload:
             default_max_tokens = get_env("LLM_MAX_TOKENS")
             if default_max_tokens:
@@ -101,6 +109,10 @@ class ChatClient:
                 except ValueError:
                     log.warning("LLM_MAX_TOKENS=%r 不是整数，已忽略",
                                 default_max_tokens)
+        return payload
+
+    def chat(self, messages: list[dict], **extra) -> str:
+        payload = self._build_payload(messages, extra)
         with trace_span(
             "llm.generate",
             kind="llm",
@@ -146,6 +158,90 @@ class ChatClient:
                 "total_tokens": int(usage.get("total_tokens") or 0),
             })
             return content
+
+    def stream_chat(self, messages: list[dict], **extra) -> Iterator[str]:
+        """OpenAI 兼容的流式 chat：逐段 yield delta.content，并记录首字延迟。"""
+        payload = self._build_payload(messages, extra, stream=True)
+        with trace_span(
+            "llm.generate.stream",
+            kind="llm",
+            component="kb-qa",
+            input={"feature": self._feature, "model": self._model,
+                   "temperature": payload.get("temperature"),
+                   "messages": messages},
+            attrs={"feature": self._feature, "model": self._model},
+        ) as span:
+            t0 = time.perf_counter()
+            first_token_ms: float | None = None
+            pieces: list[str] = []
+            try:
+                with self._client.stream(
+                    "POST",
+                    f"{self._base_url}/chat/completions",
+                    headers={"Authorization": f"Bearer {self._api_key}"},
+                    json=payload,
+                ) as resp:
+                    if resp.status_code != 200:
+                        raw = resp.read()
+                        text = (raw.decode("utf-8", errors="replace")
+                                if isinstance(raw, (bytes, bytearray)) else str(raw))
+                        raise RuntimeError(
+                            f"LLM 流式请求失败 {resp.status_code}: "
+                            f"{redact_secrets(text[:200])}"
+                        )
+                    for line in resp.iter_lines():
+                        if isinstance(line, bytes):
+                            line = line.decode("utf-8", errors="replace")
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data = line[len("data:"):].strip()
+                        if data == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data)
+                        except json.JSONDecodeError:
+                            continue
+                        choices = chunk.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta") or {}
+                        piece = delta.get("content")
+                        if piece:
+                            if first_token_ms is None:
+                                first_token_ms = round(
+                                    (time.perf_counter() - t0) * 1000, 1)
+                            pieces.append(piece)
+                            yield piece
+            except Exception as exc:
+                latency_ms = (time.perf_counter() - t0) * 1000
+                safe_msg = redact_secrets(str(exc))[:200]
+                log_llm_call(self._feature, self._model, None, latency_ms,
+                             ok=False, error=safe_msg)
+                span.fail(safe_msg)
+                span.attrs.update({"ok": False,
+                                   "latency_ms": round(latency_ms, 1)})
+                raise
+            latency_ms = (time.perf_counter() - t0) * 1000
+            log_llm_call(self._feature, self._model, None, latency_ms, ok=True)
+            span.output = {
+                "content": "".join(pieces),
+                "first_token_ms": first_token_ms,
+                "latency_ms": round(latency_ms, 1),
+            }
+            span.attrs.update({
+                "ok": True,
+                "latency_ms": round(latency_ms, 1),
+                "first_token_ms": first_token_ms or 0.0,
+            })
+
+    async def stream_chat_async(self, messages: list[dict], **extra) -> AsyncIterator[str]:
+        """异步包装：同步 httpx 流放到单个后台线程消费，避免阻塞事件循环。
+
+        必须在同一个线程/Context 里完成 sync generator 的进入和退出，
+        否则 trace_span 的 ContextVar token 会跨 Context reset 报错。
+        """
+        async for piece in _aiter_sync(self.stream_chat(messages, **extra)):
+            yield piece
 
 
 def build_context(hits: list[dict]) -> str:
@@ -255,3 +351,84 @@ def generate(question: str, hits: list[dict], llm: ChatClient | None = None) -> 
         "citations": extract_citations(answer, n),
         "bad_citations": check_citations(answer, n),
     }
+
+
+def stream_generate(question: str, hits: list[dict],
+                    llm: ChatClient | None = None) -> Iterator[str]:
+    """同步逐 token 生成器（供脚本/内部复用）。"""
+    if not hits:
+        yield "资料中未提及"
+        return
+    llm = llm or ChatClient()
+    yield from llm.stream_chat(build_messages(question, hits))
+
+
+async def stream_generate_async(question: str, hits: list[dict],
+                                llm: ChatClient | None = None) -> AsyncIterator[str]:
+    """异步逐 token 生成器；无 hit 时直接产出拒答文本。"""
+    if not hits:
+        yield "资料中未提及"
+        return
+    llm = llm or ChatClient()
+    messages = build_messages(question, hits)
+    if hasattr(llm, "stream_chat_async"):
+        async for piece in llm.stream_chat_async(messages):
+            if piece:
+                yield piece
+        return
+    if hasattr(llm, "stream_chat"):
+        iterator = iter(llm.stream_chat(messages))
+        async for piece in _aiter_sync(iterator):
+            if piece:
+                yield piece
+        return
+    answer = await asyncio.to_thread(llm.chat, messages)
+    if answer:
+        yield answer
+
+
+async def _aiter_sync(iterator: Iterator[str]) -> AsyncIterator[str]:
+    """把同步 generator 桥接成异步 generator。
+
+    整个迭代（包括其中的 trace_span with 块）都在同一个后台线程的
+    copy_context 里执行；token 经 asyncio.Queue 回传事件循环。
+    """
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue()
+    cancel = threading.Event()
+    ctx = contextvars.copy_context()
+
+    def _put(item: tuple[str, object]) -> None:
+        try:
+            loop.call_soon_threadsafe(queue.put_nowait, item)
+        except RuntimeError:  # event loop 已关闭
+            pass
+
+    def _consume() -> None:
+        try:
+            for piece in iterator:
+                if cancel.is_set():
+                    break
+                _put(("token", piece))
+        except Exception as exc:  # noqa: BLE001 - 原样回传给 async 消费方
+            _put(("error", exc))
+        finally:
+            _put(("done", None))
+
+    thread = threading.Thread(
+        target=lambda: ctx.run(_consume),
+        name="kbqa-sync-stream",
+        daemon=True,
+    )
+    thread.start()
+    try:
+        while True:
+            kind, value = await queue.get()
+            if kind == "token":
+                yield value  # type: ignore[misc]
+            elif kind == "error":
+                raise value  # type: ignore[misc]
+            else:
+                break
+    finally:
+        cancel.set()

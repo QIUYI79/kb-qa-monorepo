@@ -308,7 +308,30 @@ kb-qa-monorepo/
 }
 ```
 
-两个接口都要求 `Authorization: Bearer <JWT>`。请求体禁止传 `tenant_id`，租户由 kb-qa 从 JWT 推导。
+### `POST /api/v1/rag/stream`（kb-qa，真实 token SSE）
+
+请求体与 `/api/v1/rag/answer` 相同；响应为 `text/event-stream`，顺序推送：
+
+```text
+event: start
+data: {"type":"start","n_hits":1,"sources":[{"chunk_id":"1:10:0","score":0.25}],"trace_id":null}
+
+event: token
+data: {"type":"token","text":"CORS "}
+
+event: done
+data: {"type":"done","answer":"CORS 是跨域资源共享。[1]","citations":[1],"bad_citations":[],"sources":[...],"first_token_ms":123.4}
+```
+
+- 检索用 `asyncio.to_thread` 跑在线程池；token 来自 `generator.ChatClient.stream_chat`（OpenAI 兼容 `stream: true` 的 SSE），逐段 yield；`done.first_token_ms` 是从请求开始到第一个 token 的耗时。
+- 错误时返回 `event: error`，`message` 已脱敏；无命中返回 404；请求体带 `tenant_id` 返回 422。
+- 手工演示与首字延迟：
+
+```powershell
+.\.venv\Scripts\python.exe scripts\rag_stream_demo.py --question "CORS 是什么"
+```
+
+以上接口都要求 `Authorization: Bearer <JWT>`。请求体禁止传 `tenant_id`，租户由 kb-qa 从 JWT 推导。
 
 ### `POST /agent/chat`（Interview Agent 服务，8001）
 
@@ -400,6 +423,37 @@ data: {"type":"final","step":0,"data":{"answer":"...","session_id":"sess_...", .
   ```
 - **边界**：规则检测 + 分隔区 + 句子清理是确定性基线，不是完整安全边界；不能保证挡住
   所有改写、编码或语义绕过，也未接独立分类器。
+
+## 性能与并发（第九章）
+
+- **异步非阻塞**：`agent_runtime.llm.ChatClient` 增加 `chat_result_async` / `chat_async`，
+  把同步 httpx 调用放进 `asyncio.to_thread`；`make_decide` 优先走异步入口，兼容只实现
+  `chat()` 的旧假客户端（同样走线程池）。测试用两个并发慢请求验证在线程池中重叠执行，
+  不互相阻塞事件循环。
+- **真实 token 流式（kb-qa API 层）**：新增 `POST /api/v1/rag/stream` 真 SSE 端点；
+  `services/kb-qa/app/services/generator.py` 增加 `ChatClient.stream_chat`（解析 OpenAI
+  兼容 `data:` 行）和异步包装 `stream_chat_async` / `stream_generate_async`。事件为
+  `start → token* → done`，异常发脱敏 `error`；`done` 带完整答案、引用、来源和
+  `first_token_ms`。测试用 `httpx.MockTransport` 验证请求带 `stream: true` 且逐段产出；
+  手工可跑 `scripts/rag_stream_demo.py`。
+- **并行工具调用**：`ToolRegistry.call_many(calls, timeout)` 用 `asyncio.gather` 并发执行
+  互相独立的工具，结果顺序与输入一致，单个工具失败/超时只回填自己的 `ERROR:`，不取消
+  同批其他工具；有数据依赖的步骤仍必须串行。主循环仍是每步一个 action，不自动并行化
+  ReAct 轨迹。
+- **检索缓存**：`services/kb-qa/app/services/retrieval_cache.py` 是线程安全的进程内
+  TTL + LRU 缓存（`RETRIEVAL_CACHE_TTL` 默认 60s，`RETRIEVAL_CACHE_MAXSIZE` 默认 256，
+  `RETRIEVAL_CACHE_ENABLED=0` 可关）；key 为 tenant + question + top_k + 归一化 filters，
+  只缓存检索 hits，不缓存 LLM 答案，返回深拷贝防调用方修改。上传、删除接口和 worker
+  入库成功时调用 `invalidate_retrieval_cache()`。
+- **边界**：API 进程和 Celery worker 是不同进程，内存缓存不共享；上传/删除会清 API
+  进程缓存，worker 入库完成后 API 侧最坏等一个 TTL 过期，不是跨进程强一致失效。
+  `interview_agent` 聊天页的 `/agent/chat/stream` 仍是步骤事件流，最终答案在 `final`
+  一次性返回；token 级 SSE 目前只在 kb-qa API 层提供，尚未接入聊天页。
+- **首字延迟实测**（2026-12-25，真实 DeepSeek-V3，本地临时 uvicorn，问题“CORS 是什么”，
+  tenant 1，top_k=3）：服务端 `first_token_ms=1653.3ms`，脚本本地测得 1657.1ms，总耗时
+  4089.4ms，`events=start + token×多个 + done`，`citations=[2,3]`、`bad_citations=[]`。
+  这是单次请求且包含检索耗时，不作为稳定 SLA；实测还暴露并修复了 sync `stream_chat`
+  的 trace ContextVar 跨线程 reset 问题。
 
 ## 新增业务 Agent
 

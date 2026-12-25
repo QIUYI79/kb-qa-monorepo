@@ -85,6 +85,7 @@ flowchart TB
 | HITL 中断恢复 | `hitl.py` + `scripts/hitl_refund_demo.py` | ⚠️ 独立模块 | LangGraph + SqliteSaver：`interrupt()` 暂停，`Command(resume=...)` 从断点继续（4.7）；`scripts/hitl_refund_demo.py --decision approve/reject` 演示退款暂停 → 人工确认 → 执行/拒绝，不接主链路 |
 | 安全与权限 | `agent_runtime/security.py` + kb-qa `prompt_guard.py` / `redact.py` | ✅ 主链路 | 中英文规则扫描用户问题与简历/JD 等不可信字段；检索片段清理指令样式句并包 `<knowledge_data>`、问题包 `<user_input>`，system 声明分隔区是数据不是命令；命中写 `security.input_check` / `security.retrieved_content` trace 告警；trace、`llm_calls.jsonl`、错误信息脱敏；租户只从 JWT 推导、工具 schema 无 tenant。规则基线不是完整安全边界 |
 | 消息总线 / SSE | `events.py` + `runtime.py` + `runner.py` + `interview_agent/server.py` | ✅ 主链路（SSE 端点） | 最小进程内 `EventBus`（不是 Kafka/RabbitMQ）：`AgentRuntime` 发 `thinking / tool_call / tool_result / error`，`run_rag_agent` 发 `final`；`POST /agent/chat/stream` 以 SSE 推送，聊天页读取并展示「正在思考 / 调用工具 / 工具返回」；原 `/agent/chat` JSON 不变。是步骤事件流，不是逐 token |
+| 性能与并发 | `llm.py` + `runtime.py` + kb-qa `rag.py` / `generator.py` / `retrieval_cache.py` | ✅ 库能力 / kb-qa API 层 | `ChatClient.chat_result_async` + `make_decide` 异步入口（同步调用走 `asyncio.to_thread`）；`ToolRegistry.call_many` 并发独立工具（`asyncio.gather`，失败隔离、顺序保持）；kb-qa 新增真 SSE `POST /api/v1/rag/stream`（`start → token* → done/error`，带 `first_token_ms`）；检索 TTL+LRU 进程内缓存（默认 60s/256 条，不缓存 LLM 答案）。边界：主循环仍单 action 串行；缓存不跨 API/worker 进程强一致失效；聊天页仍非逐 token |
 
 ---
 
@@ -94,6 +95,7 @@ flowchart TB
 - **qa 模式**：知识库问答。简历 / 岗位 / JD 通过 `AgentState.context` 注入 decide prompt；强制引用校验，资料不足拒答
 - **mock 模式**：模拟面试。`MOCK_INSTRUCTIONS`；`pick_question` 从 12 道题库抽题，`score_answer` 给 0–100 评分；不强制引用
 - **会话与 SSE**：服务端 `SessionMemoryStore` 按 `session_id` 维护 `SessionMemory`（首次用请求 `history` 初始化，LRU 256）；`/agent/chat/stream` 推 `thinking / tool_call / tool_result / error / final`，最终答案在 `final` 一次性返回（不是逐 token）。`llm.py` 的 `stream_chat` 有库层首字延迟实测（467ms），不要讲成全链路逐 token 流式
+- **kb-qa token SSE（第九章）**：kb-qa 新增真实 `POST /api/v1/rag/stream`（`text/event-stream`），先 `asyncio.to_thread` 检索，再通过 `ChatClient.stream_chat` 逐段推送 `start → token* → done`，异常发脱敏 `error`；`done.first_token_ms` 记录首字延迟。手工脚本 `scripts/rag_stream_demo.py`；当前只在 kb-qa API 层提供，未接入 interview_agent 聊天页
 - **私有化边界**：`docker compose -f deploy/docker-compose.yml up` 四个容器（redis / kb-qa API / kb-qa Worker / interview_agent）；数据落本机 SQLite + Chroma；租户从 JWT 推导，禁止请求体传 `tenant_id`
 - **文档格式**：`.md` / `.markdown` / `.txt`，≤ 5MB，租户内按 md5 去重（重复 409）
 - **模型接入**：LLM 和 Embedding 都是 OpenAI 兼容接口，改 `LLM_BASE_URL` / `EMBEDDING_BASE_URL` 即可换端点；当前实测用的是 DeepSeek-V3 + bge-large-zh-v1.5（云端 API），本地模型未实测，别写"本地推理已跑通"
@@ -106,7 +108,8 @@ flowchart TB
 - 工具选择实验（第四章）：30 任务 × 双模型；描述极简会掉分，粒度过粗参数崩塌（Qwen2.5-7B 参数合法率 0%）
 - 端到端（第五章，45 题）：baseline 完成率 80.0%（36/45），平均 token 1816.6，平均费用 0.0043 元/题；`decide` 调用占成本大头（0.147 元 / 0.194 元）
 - 50 轮对话上下文压缩 15,806 → 1,438 token（−91%）
-- 流式首字延迟 467ms
+- 流式首字延迟 467ms（第二章 `agent_runtime` 库层实测）
+- 第九章 `/api/v1/rag/stream` 真 SSE 实测（2026-12-25，DeepSeek-V3，问题“CORS 是什么”，tenant 1，top_k=3）：服务端 `first_token_ms=1653.3ms`（脚本本地 1657.1ms），总耗时 4089.4ms，`start → token×多个 → done`，`citations=[2,3]`、`bad_citations=[]`；单次请求且包含检索耗时，不代表稳定 SLA
 
 口径和脚本都在 README 正文和 `docs/eval/ch5/`，被追问时直接翻 `evals/README.md`。
 
@@ -123,12 +126,15 @@ flowchart TB
 - MCP 主链路可开关：`MCP_ENABLED=1` 时先查 `/api/auth/me` 取 tenant，再走 stdio MCP retrieve，失败回退 HTTP（默认关闭）
 - 最小进程内 `EventBus` + `/agent/chat/stream` SSE：推 `thinking / tool_call / tool_result / final`，前端展示步骤状态
 - 安全与权限：输入/检索双路 Prompt 注入检测 + 不可信数据分隔区 + 检索句隔离，命中写 trace 告警；租户只从 JWT 推导（无 tenant 503 fail-closed）；trace / 成本日志 / 错误信息密钥脱敏
+- 性能与并发：LLM 决策异步入口 + 线程池（并发请求不阻塞事件循环）；`ToolRegistry.call_many` 并发独立工具、失败隔离、结果保序；kb-qa `/api/v1/rag/stream` 真 SSE 逐 token（带 `first_token_ms`）；检索 TTL+LRU 缓存（tenant+question+top_k+filters 隔离，只缓存检索不缓存答案）
 - LangGraph 状态图 / HITL / Plan-and-Execute「有实现、有单测」——如实补一句「独立模块，没接主链路」；HITL 另有独立退款演示脚本
 
 **不能说**
 
 - ❌「消息总线是 Kafka/RabbitMQ 这类分布式消息队列」——只有进程内最小 EventBus，单次运行/单个 SSE 连接用
-- ❌「前端已经逐 token 流式输出」——`/agent/chat/stream` 推的是步骤事件，最终答案在 `final` 一次性返回；`stream_chat` 的 token 流只是库层实验
+- ❌「聊天页已经逐 token 流式输出」——`/agent/chat/stream` 仍推步骤事件，最终答案在 `final` 一次性返回；token 级真 SSE 在 kb-qa `/api/v1/rag/stream`（API 层已实现并有单测），但尚未接入聊天页；`stream_chat` 首字延迟 467ms 是库层实测
+- ❌「检索缓存跨进程强一致失效」——缓存是 API 进程内存 TTL/LRU；上传/删除会清本进程缓存，Celery worker 入库完成后 API 侧最坏等 TTL（默认 60s）
+- ❌「主循环会自动并行调用工具」——`call_many` 是可复用库能力，当前 decide–act 每步仍执行一个 action，有依赖的步骤必须串行
 - ❌「所有第四章能力都接进了业务链路」——`LongTermMemory`、规划、状态机、状态图、HITL 仍未接主链路；MCP 是开关、默认走 HTTP
 - ❌「多 Agent 编排」——这是单 Agent + 工具
 - ❌「Prompt 注入已经 100% 防住」——只做了规则检测 + 分隔区 + 句子隔离，是确定性基线，不是完整安全边界，未接独立分类器
@@ -178,5 +184,6 @@ flowchart TB
 2. **挂 MCP（已做，开关）**：`MCP_ENABLED=1` 时 runner 先查 `/api/auth/me` 取 `tenant_id`，再用 `mcp_tools` 的 retrieve 替换 HTTP retrieve；取不到 tenant / 启动失败回退 HTTP 并记 warning；默认关闭。
 3. **消息总线 + SSE（已做）**：`agent_runtime/events.py` 最小进程内 `EventBus`；runtime/runner 发 `thinking / tool_call / tool_result / error / final`；`POST /agent/chat/stream` 以 SSE 推送；聊天页接入。它是步骤事件流，不是逐 token，也不是分布式消息队列。
 4. **第八章安全与权限（已做）**：`agent_runtime/security.py` + kb-qa `prompt_guard.py` / `redact.py`；直接/间接注入检测写 trace span，检索片段清理并包数据区；日志/trace 脱敏；租户 JWT fail-closed 与越权回归测试；`scripts/hitl_refund_demo.py` 独立演示退款人工确认（不接主链路）。
+5. **第九章性能与并发（已做）**：`ChatClient.chat_result_async` / `make_decide` 异步线程池入口；`ToolRegistry.call_many` 并行独立工具；kb-qa `POST /api/v1/rag/stream` 真 SSE token 端点（`scripts/rag_stream_demo.py` 手工演示 + `first_token_ms`）；检索 TTL/LRU 进程内缓存与上传/删除/worker 入库失效钩子。未接入聊天页、不承诺跨进程强一致失效。
 
 > 第 6 章及以后在这三项之上继续；尚未接入主链路的仍是 `LongTermMemory`、Plan-and-Execute、`RefundWorkflow`、LangGraph、HITL。

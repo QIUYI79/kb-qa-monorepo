@@ -15,6 +15,7 @@ from app.db.models import Document, Task
 from app.db.session import get_db
 from app.deps import get_current_tenant
 from app.services.parser import SUPPORTED
+from app.services.retrieval_cache import invalidate_retrieval_cache
 from app.workers.task_kb_ingest import ingest_document
 
 
@@ -81,7 +82,8 @@ def upload(file: UploadFile = File(...),
         db.commit()
         raise HTTPException(status_code=503, detail="任务队列不可用，请稍后重试")
 
-
+    # 新文档已入队：清掉本项目内检索缓存，避免旧结果继续命中
+    invalidate_retrieval_cache()
     return {"doc_id": doc.id, "task_id": task.id, "status": "accepted"}
 
 
@@ -148,4 +150,6 @@ def delete_document(doc_id: int,
     except OSError:
         # 文件被占用不影响接口语义，DB 已经删了
         pass
+    # 文档删除后让后续检索重新查向量库，不返回已删除片段
+    invalidate_retrieval_cache()
     return None

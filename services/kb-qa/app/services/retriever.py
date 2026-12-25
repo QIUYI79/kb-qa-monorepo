@@ -19,6 +19,7 @@ from app.services.query_rewrite import enabled as rewrite_enabled
 from app.services.query_rewrite import hyde, hyde_enabled, rewrite
 from app.services.reranker import enabled as rerank_enabled
 from app.services.reranker import rerank
+from app.services.retrieval_cache import make_cache_key, retrieval_cache
 
 
 def hybrid_enabled() -> bool:
@@ -80,13 +81,33 @@ def retrieve(question: str, tenant_id: str, embedder: Embedder,
              filters: dict | None = None, llm=None) -> list[dict]:
     if not question or not question.strip():
         raise ValueError("question 不能为空")
+    if not tenant_id:
+        raise ValueError("tenant_id 不能为空")
+    cache_key = make_cache_key(tenant_id, question, top_k, filters)
+    cached = retrieval_cache.get(cache_key)
+    if cached is not None:
+        with trace_span(
+            "kb.retrieve",
+            kind="retrieval",
+            component="kb-qa",
+            input={"question": question, "top_k": top_k,
+                   "filters": filters, "tenant_id": str(tenant_id)},
+            attrs={"top_k": top_k, "cache_hit": True},
+        ) as span:
+            span.output = {
+                "hits": len(cached),
+                "chunk_ids": [h.get("chunk_id") for h in cached[:10]],
+                "cache_hit": True,
+            }
+            span.attrs.update({"hits": len(cached), "cache_hit": True})
+            return cached
     with trace_span(
         "kb.retrieve",
         kind="retrieval",
         component="kb-qa",
         input={"question": question, "top_k": top_k,
                "filters": filters, "tenant_id": str(tenant_id)},
-        attrs={"top_k": top_k},
+        attrs={"top_k": top_k, "cache_hit": False},
     ) as span:
         rerank_on = rerank_enabled()
         recall_k = max(top_k, 10) if (rerank_on or hybrid_enabled()) else top_k
@@ -119,5 +140,7 @@ def retrieve(question: str, tenant_id: str, embedder: Embedder,
             "queries": queries,
         }
         span.attrs.update({"hits": len(out), "queries": len(queries),
-                           "rerank": bool(rerank_on), "hybrid": bool(hybrid_enabled())})
+                           "rerank": bool(rerank_on), "hybrid": bool(hybrid_enabled()),
+                           "cache_hit": False})
+        retrieval_cache.set(cache_key, out)
         return out

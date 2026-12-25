@@ -17,6 +17,7 @@ from app.db.models import Document, Task
 from app.db.session import SessionLocal
 from app.services.embedder import RealEmbedder
 from app.services.ingest import compute_fingerprint, run_ingest
+from app.services.retrieval_cache import invalidate_retrieval_cache
 from app.workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
@@ -121,6 +122,8 @@ def ingest_document(self, document_id: int) -> dict:
         doc.ingest_version = (doc.ingest_version or 1) + 1
         _finish(db, task, doc)
         logger.info("ingest 成功 document_id=%s chunks=%s", document_id, n)
+        # 独立 worker 进程只清自己的内存缓存；API 进程最坏等 TTL 过期
+        invalidate_retrieval_cache()
         return {"document_id": document_id, "status": "SUCCESS", "chunks": n}
 
     except PERMANENT_ERRORS as e:

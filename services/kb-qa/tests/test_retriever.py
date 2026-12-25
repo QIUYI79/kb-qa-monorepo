@@ -25,6 +25,8 @@ class FakeStore:
 
 @pytest.fixture(autouse=True)
 def _clean_flags(monkeypatch):
+    # 这些用例只测检索算法本身，避免进程内检索缓存跨用例影响 store.calls
+    monkeypatch.setenv("RETRIEVAL_CACHE_ENABLED", "0")
     for k in ("QUERY_REWRITE", "QUERY_REWRITE_ALL", "HYDE", "QUERY_DECOMPOSE",
               "QUERY_DECOMPOSE_ALL", "HYBRID", "RERANK"):
         monkeypatch.delenv(k, raising=False)
