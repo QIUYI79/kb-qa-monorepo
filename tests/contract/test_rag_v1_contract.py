@@ -16,8 +16,10 @@ def test_openapi_declares_v1_rag_routes(api):
 
     retrieve_in = spec["components"]["schemas"]["RetrieveIn"]["properties"]
     answer_in = spec["components"]["schemas"]["RagAnswerIn"]["properties"]
-    assert set(retrieve_in) == {"question", "top_k"}
-    assert set(answer_in) == {"question", "top_k"}
+    required = {"question", "top_k"}
+    allowed = required | {"doc_id", "doc_type"}  # 3.7 元数据过滤可选条件
+    assert required <= set(retrieve_in) <= allowed
+    assert required <= set(answer_in) <= allowed
 
 
 def test_retrieve_contract(api, alice_headers):

@@ -31,6 +31,25 @@ def test_retrieve_uses_v1_route_and_bearer_token():
     }
 
 
+def test_whoami_uses_current_token_and_returns_tenant():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["path"] = request.url.path
+        seen["auth"] = request.headers["authorization"]
+        return httpx.Response(200, json={
+            "user_id": 1, "username": "alice", "tenant_id": "1",
+        })
+
+    client = KbqaClient(
+        base_url="http://kbqa.test",
+        token="jwt-token",
+        transport=httpx.MockTransport(handler),
+    )
+    assert asyncio.run(client.whoami())["tenant_id"] == "1"
+    assert seen == {"path": "/api/auth/me", "auth": "Bearer jwt-token"}
+
+
 def test_rag_answer_uses_v1_route():
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/api/v1/rag/answer"
