@@ -15,6 +15,7 @@
 
 终态 done / cancelled 不可回退到之前的任何状态。
 """
+import inspect
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -49,16 +50,16 @@ _NO = ("取消", "不退了", "算了", "否", "不", "no", "n")
 _CN_NUM = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5}
 
 
-@dataclass
+@dataclass(init=False)
 class RefundWorkflow:
     """退款槽位填充状态机。
 
     list_orders: 无参数，返回当前用户可退订单列表（每项含 order_id/title/price/status）。
-    refund: 可选，执行退款；测试可注入假函数记录调用。
+    refund: 可选，执行退款；测试可注入假函数记录调用。支持
+        refund(order_id, reason) 或 refund(order_id, reason, idempotency_key=...)。
     """
 
     list_orders: Callable[[], list[dict]]
-    refund: Callable[[str, str], dict] | None = None
     state: str = "idle"
     slots: dict[str, Any] = field(default_factory=lambda: {
         "order_id": None,
@@ -67,6 +68,56 @@ class RefundWorkflow:
     })
     orders: list[dict] = field(default_factory=list)
     history: list[dict] = field(default_factory=list)
+    idempotency_results: dict[str, dict] = field(default_factory=dict)
+
+    def __init__(self, list_orders: Callable[[], list[dict]],
+                 refund: Callable[..., dict] | None = None,
+                 state: str = "idle",
+                 slots: dict[str, Any] | None = None,
+                 orders: list[dict] | None = None,
+                 history: list[dict] | None = None,
+                 idempotency_results: dict[str, dict] | None = None) -> None:
+        self.list_orders = list_orders
+        self._refund_impl = refund
+        self.state = state
+        self.slots = dict(slots) if slots is not None else {
+            "order_id": None,
+            "reason": None,
+            "confirmed": False,
+        }
+        self.orders = list(orders or [])
+        self.history = list(history or [])
+        self.idempotency_results = dict(idempotency_results or {})
+
+    def refund(self, order_id: str, reason: str,
+               idempotency_key: str | None = None) -> dict:
+        """幂等执行退款：同 key 直接返回首次结果，不重复调用下游。"""
+        key = (idempotency_key or "").strip()
+        if key and key in self.idempotency_results:
+            return dict(self.idempotency_results[key])
+        impl = self._refund_impl
+        if impl is None:
+            result: dict = {"ok": True}
+        else:
+            params = None
+            try:
+                params = inspect.signature(impl).parameters
+            except (TypeError, ValueError):
+                params = None
+            accepts_key = params is not None and (
+                "idempotency_key" in params
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD
+                       for p in params.values())
+            )
+            if accepts_key:
+                result = impl(order_id, reason, idempotency_key=key)
+            else:
+                result = impl(order_id, reason)
+            if not isinstance(result, dict):
+                result = {"ok": True, "result": result}
+        if key:
+            self.idempotency_results[key] = dict(result)
+        return dict(result)
 
     # ---------- 状态迁移 ----------
     def can_transition(self, target: str) -> bool:
@@ -86,12 +137,13 @@ class RefundWorkflow:
             "slots": dict(self.slots),
             "orders": list(self.orders),
             "history": list(self.history),
+            "idempotency_results": dict(self.idempotency_results),
         }
 
     @classmethod
     def from_snapshot(cls, data: dict, *,
                       list_orders: Callable[[], list[dict]],
-                      refund: Callable[[str, str], dict] | None = None
+                      refund: Callable[..., dict] | None = None
                       ) -> "RefundWorkflow":
         return cls(
             list_orders=list_orders,
@@ -100,6 +152,7 @@ class RefundWorkflow:
             slots=dict(data.get("slots") or {}),
             orders=list(data.get("orders") or []),
             history=list(data.get("history") or []),
+            idempotency_results=dict(data.get("idempotency_results") or {}),
         )
 
     # ---------- 工具 ----------
@@ -249,11 +302,17 @@ class RefundWorkflow:
             self.slots["confirmed"] = True
             self._to("processing")
             order = self._order_by_id(self.slots["order_id"]) or {}
+            idem_key = str(self.slots.get("idempotency_key") or "").strip()
+            if not idem_key:
+                idem_key = (
+                    f"refund:{self.slots['order_id']}:{self.slots['reason']}"
+                )[:120]
+                self.slots["idempotency_key"] = idem_key
             try:
-                if self.refund is not None:
-                    res = self.refund(self.slots["order_id"], self.slots["reason"])
-                else:
-                    res = {"ok": True}
+                self.refund(
+                    self.slots["order_id"], self.slots["reason"],
+                    idempotency_key=idem_key,
+                )
             except Exception as exc:  # noqa: BLE001 - 失败回到确认态可重试
                 self._to("awaiting_confirm")
                 return WorkflowReply(
