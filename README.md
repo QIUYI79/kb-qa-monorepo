@@ -1,3 +1,7 @@
+<div align="center">
+<img src="https://capsule-render.vercel.app/api?type=waving&color=0:0F2027,50:203A43,100:2C5364&height=200&section=header&text=Agent%20Runtime%20%2B%20Private%20AI%20Assistant&fontSize=40&fontColor=ffffff&animation=fadeIn&fontAlignY=36&desc=Self-built%20Agent%20Runtime%20%C2%B7%20Multi-tenant%20RAG%20%C2%B7%20Measured%20by%20Ablation&descAlignY=58&descSize=16" width="100%"/>
+</div>
+
 # Agent Runtime + 私有化 AI 助理
 
 **自研 Agent Runtime 底座 + 跑在上面的私有化 AI 助理（面试场景）+ 多租户 RAG 服务，单仓库多运行单元。**
