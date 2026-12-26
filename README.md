@@ -478,6 +478,17 @@ data: {"type":"final","step":0,"data":{"answer":"...","session_id":"sess_...", .
 .\.venv\Scripts\python.exe scripts\llm_cost_alert.py --daily-budget 1 --total-budget 20
 ```
 
+## 业务领域知识（第十二章）
+
+- **电商售后（独立模块示例，不接主链路）**：`packages/agent_runtime/src/agent_runtime/workflow.py` 的 `RefundWorkflow` 是状态机/槽位填充示例，没有真实订单、支付、退款接口。`scripts/refund_workflow_demo.py` 演示四类路径：槽位填充 happy path、取消终态不可回退、上游没有可退订单直接取消、失败重试与同幂等键重放。可退订单由上游 `list_orders` 返回（返回空列表进入 `cancelled`）；`done` / `cancelled` 为终态，再来输入不迁移也不触发退款；默认幂等键为 `refund:{order_id}:{reason}`（截断 120 字符），失败回 `awaiting_confirm` 后重试复用同 key，成功后同 key 重放直接返回首次结果、不再调用下游。边界：幂等结果只存在实例/快照里，不是持久化或分布式幂等；取消只在 `awaiting_confirm` 被识别；不宣称业务产品化。单测见 `test_workflow.py`（10 条）与 `test_refund_workflow_demo.py`（2 条）。
+- **SaaS 多租户（JWT 租户隔离）**：租户来自 JWT 对应的服务端用户记录，不来自请求体或 LLM。JWT payload 只有 `sub` / `exp`；`get_current_user` 查库取 `user.tenant_id`，`get_current_tenant` 注入路由，无 tenant 直接 503 fail-closed。`/api/v1/retrieve`、`/api/v1/rag/answer`、`/api/v1/rag/stream` 的 `extra="forbid"`，请求体带 `tenant_id` 返回 422。`GET /api/auth/me` 只返回当前 token 用户的 `user_id / username / tenant_id`，query 中的 `tenant_id` 不生效（真实 JWT + 临时 SQLite 回归测试）。跨租户：文档列表不交叉、任务/删除 404、Chroma 查询强制本租户、检索缓存 key 含 tenant；模型侧工具 schema 只有 `question`，MCP 的 tenant 由可信客户端先调 `/api/auth/me` 获取后注入。边界：只有租户隔离，`User.role` 字段存在但未实现 RBAC/管理员权限/垂直越权防护。
+- **答题材料**：状态图、越权矩阵、30 秒表述与追问见 `docs/第十二章-业务领域知识-答题材料.md`。
+
+```powershell
+.\.venv\Scripts\python.exe scripts\refund_workflow_demo.py
+.\.venv\Scripts\python.exe scripts\refund_workflow_demo.py --scenario idempotency --json
+```
+
 ## 新增业务 Agent
 
 1. 复制 `agents/interview_agent` 为新目录。
