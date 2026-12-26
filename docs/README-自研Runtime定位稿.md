@@ -1,6 +1,6 @@
 # kb-qa-monorepo README 定位稿：自研 Agent Runtime + 私有化 AI 助理
 
-> 依据：当前 `origin/main`（已合入第六章前收尾及第六至九章；第十章数据存储与一致性按本章节补入）。本文的"已实现 / 未接入"全部按代码现状写，不按设计稿写。
+> 依据：当前 `origin/main`（已合入第六章前收尾及第六至十一章；第十一章部署与运维按本章节补入）。本文的"已实现 / 未接入"全部按代码现状写，不按设计稿写。
 > 用法：第 1 节可直接替换现有 README 开头；第 8、9 节可直接用于简历和面试。
 
 ---
@@ -87,6 +87,7 @@ flowchart TB
 | 消息总线 / SSE | `events.py` + `runtime.py` + `runner.py` + `interview_agent/server.py` | ✅ 主链路（SSE 端点） | 最小进程内 `EventBus`（不是 Kafka/RabbitMQ）：`AgentRuntime` 发 `thinking / tool_call / tool_result / error`，`run_rag_agent` 发 `final`；`POST /agent/chat/stream` 以 SSE 推送，聊天页读取并展示「正在思考 / 调用工具 / 工具返回」；原 `/agent/chat` JSON 不变。是步骤事件流，不是逐 token |
 | 性能与并发 | `llm.py` + `runtime.py` + kb-qa `rag.py` / `generator.py` / `retrieval_cache.py` | ✅ 库能力 / kb-qa API 层 | `ChatClient.chat_result_async` + `make_decide` 异步入口（同步调用走 `asyncio.to_thread`）；`ToolRegistry.call_many` 并发独立工具（`asyncio.gather`，失败隔离、顺序保持）；kb-qa 新增真 SSE `POST /api/v1/rag/stream`（`start → token* → done/error`，带 `first_token_ms`）；检索 TTL+LRU 进程内缓存（默认 60s/256 条，不缓存 LLM 答案）。边界：主循环仍单 action 串行；缓存不跨 API/worker 进程强一致失效；聊天页仍非逐 token |
 | 数据存储与一致性 | `sessions.py` + `hitl.py` + `kb.py` / `test_delete_consistency.py` | ✅ 会话存储主链路（Redis 可选）/ ⚠️ HITL 独立模块 / ✅ 删除回归 | `SessionMemoryStore` 支持 Redis + TTL（默认 1800s，故障回退进程内 LRU，`/agent/chat` 与 `/chat/stream` 回答后 `save()`）；HITL 用 `SqliteSaver`，已有“关闭重开 SQLite 后 resume 继续”测试和独立演示脚本，不接主链路；`DELETE /api/documents/{id}` 硬删顺序 向量→DB→文件 并清检索缓存，`test_delete_consistency.py` 验证删除后 `/api/v1/retrieve` 返回 `hits=[]`。边界：无跨存储事务、不是软删除；Redis 回退期间不回填 |
+| 部署与运维 | `config.py` + `scripts/check_config.py` + `scripts/llm_cost_alert.py` | ✅ 配置预检/启动校验 + 本地成本告警 | 根 `.env` 与 `services/kb-qa/.env` 共用同一份校验逻辑：真实 FastAPI `lifespan` 缺 Key/非法配置 fail-fast，`check_config.py` 可单独预检/JSON，报错只报变量名不回显值；`llm_cost_alert.py` 支持按日/总费用阈值、JSON 与退出码 0/2/1，按北京时间归日。**本地估算，不是云账单**：静态价格表、未登记模型只计 token 不计费用；未接云监控 |
 
 ---
 
@@ -129,6 +130,7 @@ flowchart TB
 - 最小进程内 `EventBus` + `/agent/chat/stream` SSE：推 `thinking / tool_call / tool_result / final`，前端展示步骤状态
 - 安全与权限：输入/检索双路 Prompt 注入检测 + 不可信数据分隔区 + 检索句隔离，命中写 trace 告警；租户只从 JWT 推导（无 tenant 503 fail-closed）；trace / 成本日志 / 错误信息密钥脱敏
 - 性能与并发：LLM 决策异步入口 + 线程池（并发请求不阻塞事件循环）；`ToolRegistry.call_many` 并发独立工具、失败隔离、结果保序；kb-qa `/api/v1/rag/stream` 真 SSE 逐 token（带 `first_token_ms`）；检索 TTL+LRU 缓存（tenant+question+top_k+filters 隔离，只缓存检索不缓存答案）
+- 部署与运维：配置清单 `docs/配置清单.md` + `scripts/check_config.py` 预检 + FastAPI 启动校验（缺 Key/非法配置 fail-fast，报错不回显密钥）；`scripts/llm_cost_alert.py` 按日/总费用阈值告警（退出码 0/2/1、支持 JSON），口径为本地静态价格估算
 - LangGraph 状态图 / HITL / Plan-and-Execute「有实现、有单测」——如实补一句「独立模块，没接主链路」；HITL 另有独立退款演示脚本
 
 **不能说**
@@ -143,6 +145,7 @@ flowchart TB
 - ❌「多 Agent 编排」——这是单 Agent + 工具
 - ❌「Prompt 注入已经 100% 防住」——只做了规则检测 + 分隔区 + 句子隔离，是确定性基线，不是完整安全边界，未接独立分类器
 - ❌「本地模型私有化推理」——LLM 走的是云端 API
+- ❌「成本是云账单 / 已接入云监控告警」——`llm_cost_alert.py` 基于本地 JSONL 和静态价格表估算，未登记模型只统计 token 不计费用；告警只是本地脚本退出码/JSON，未接云监控平台
 
 ---
 
@@ -190,5 +193,6 @@ flowchart TB
 4. **第八章安全与权限（已做）**：`agent_runtime/security.py` + kb-qa `prompt_guard.py` / `redact.py`；直接/间接注入检测写 trace span，检索片段清理并包数据区；日志/trace 脱敏；租户 JWT fail-closed 与越权回归测试；`scripts/hitl_refund_demo.py` 独立演示退款人工确认（不接主链路）。
 5. **第九章性能与并发（已做）**：`ChatClient.chat_result_async` / `make_decide` 异步线程池入口；`ToolRegistry.call_many` 并行独立工具；kb-qa `POST /api/v1/rag/stream` 真 SSE token 端点（`scripts/rag_stream_demo.py` 手工演示 + `first_token_ms`）；检索 TTL/LRU 进程内缓存与上传/删除/worker 入库失效钩子。未接入聊天页、不承诺跨进程强一致失效。
 6. **第十章数据存储与一致性（已做）**：`interview_agent` 的 `SessionMemoryStore` 支持 Redis + TTL（`SESSION_REDIS_URL` 可选，默认 1800s，失败回退进程内 LRU），`/agent/chat` 与 `/agent/chat/stream` 回答后 `save()`；HITL SQLite 检查点重开续跑测试与演示脚本保留，仍为独立模块；`kb-qa` 删除文档后检索不到的回归测试 + 缓存失效验证，硬删边界写清。
+7. **第十一章部署与运维（已做）**：`docs/配置清单.md` 按代码实际读取项整理模型/端点、超时/重试、MCP、Redis、Prompt 变体、缓存、trace；`scripts/check_config.py` 分服务预检（`--json`，exit 0/1）；`interview_agent` 与 `kb-qa` 的 FastAPI `lifespan` 启动时调用同一套校验（缺 Key/非法值 fail-fast，错误只报变量名不回显值）；`scripts/llm_cost_alert.py` 支持 `--daily-budget` / `--total-budget`，exit 0/2/1 + JSON，按 +8 归日；明确“本地估算，不是云账单”，未登记模型只计 token。
 
 > 第 6 章及以后在这三项之上继续；尚未接入主链路的仍是 `LongTermMemory`、Plan-and-Execute、`RefundWorkflow`、LangGraph、HITL。

@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
@@ -11,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from agent_runtime.config import ConfigError, validate_agent_config
 from agent_runtime.events import EventBus, encode_sse
 from agent_runtime.observability import (
     get_session_id,
@@ -103,7 +105,17 @@ class AgentChatOut(BaseModel):
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="Interview Agent", version="0.1.0")
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        """启动时校验必需配置；缺 Key/非法配置时 fail-fast，不打印值。"""
+        report = validate_agent_config()
+        for item in report.warnings:
+            log.warning("配置提醒 %s: %s", item.name, item.message)
+        if not report.ok:
+            raise ConfigError(report)
+        yield
+
+    app = FastAPI(title="Interview Agent", version="0.1.0", lifespan=lifespan)
 
     # The chat page is static and uses Bearer JWT in the request body, not cookies.
     app.add_middleware(
