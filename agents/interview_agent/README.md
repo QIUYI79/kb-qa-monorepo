@@ -25,6 +25,8 @@
 
 浏览器打开 `http://127.0.0.1:8001/`，填入 kb-qa 登录得到的 JWT 即可聊天；左侧可切换「知识问答 / 模拟面试」，并填写岗位、简历、JD。
 
+启动时 `lifespan` 会校验根 `.env`（缺 LLM Key 或配置非法会直接启动失败，报错不回显值）；启动前也可单独跑 `scripts/check_config.py --service agent`，配置项见 `docs/配置清单.md`。
+
 ## CLI 调用
 
 ```powershell

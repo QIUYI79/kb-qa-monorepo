@@ -159,7 +159,7 @@ Copy-Item .env.example .env
 Copy-Item .env.example services\kb-qa\.env
 ```
 
-填写 `LLM_API_KEY` / `SILICONFLOW_API_KEY`、`JWT_SECRET` 等信息。业务 Agent 使用根目录 `.env` 中的 `KB_QA_BASE_URL` 和 `KB_QA_TOKEN`。
+填写 `LLM_API_KEY` / `SILICONFLOW_API_KEY`、`JWT_SECRET` 等信息。业务 Agent 使用根目录 `.env` 中的 `KB_QA_BASE_URL` 和 `KB_QA_TOKEN`。启动前可先跑 `.\.venv\Scripts\python.exe scripts\check_config.py` 预检配置，详见 `docs/配置清单.md`。
 
 #### 3. 初始化并启动 kb-qa
 
@@ -464,6 +464,19 @@ data: {"type":"final","step":0,"data":{"answer":"...","session_id":"sess_...", .
 - **状态持久化（HITL，独立模块）**：`packages/agent_runtime/src/agent_runtime/hitl.py` 使用 LangGraph `SqliteSaver` 检查点；`test_refund_pauses_before_execution_and_resumes_after_restart` 覆盖关闭连接并重新打开同一个 SQLite 文件后 `Command(resume=...)` 继续执行，未人工确认前不执行。演示命令 `.\.venv\Scripts\python.exe scripts\hitl_refund_demo.py --decision approve` 输出 `paused_status=pending_review` → `decision=approve` → `final_status=done`，audit `prepare:ok -> human_review:approved -> execute:ok`。HITL 仍未接面试主链路，不宣称业务工作流已接 SQLite 快照。
 - **文档删除与检索一致性（硬删）**：`DELETE /api/documents/{doc_id}` 顺序仍是 向量 → task/document 行 → 磁盘文件，删除后调用 `invalidate_retrieval_cache()`。`services/kb-qa/tests/test_delete_consistency.py` 用真实路由 + 临时 SQLite/Chroma 回归：删除前 `/api/v1/retrieve` 返回 `1:{doc_id}:0`，删除后同一问题返回 `hits=[]`（即使删除前结果已经进入缓存），文件和数据库行也一并删除。
 - **删除边界**：这是硬删，不是软删除，也没有跨 Chroma/SQLite 的分布式事务。顺序上先删向量：若向量删除抛异常会在删 DB 前失败并返回 500，文档/文件还在，可重试；若向量删成功但 DB 提交失败，会留下有 DB 记录但无向量的孤儿文档，需要脚本或人工清理，不承诺双写原子性。
+
+## 部署与运维（第十一章）
+
+- **集中配置清单与预检**：按代码实际读取项整理在 `docs/配置清单.md`（模型/端点、超时/重试、MCP、Redis、Prompt 变体、检索缓存、trace），`.env.example` 补齐超时、重试、缓存、trace 等核对项。`scripts/check_config.py` 分别检查根 `.env`（`interview_agent`）和 `services/kb-qa/.env`（kb-qa），支持 `--json`，退出码 `0` 通过 / `1` 有 error。
+- **启动校验（fail-fast，不回显值）**：`interview_agent` 与 `kb-qa` 的 FastAPI `lifespan` 在真实启动时调用同一套校验；缺 Key 或非法配置直接 `ConfigError` 启动失败，warning 只记日志（`SESSION_REDIS_URL` 留空、`SESSION_TOKEN_BUDGET=0`、JWT 使用开发默认密钥等）。报错只列变量名和修复方式，不打印配置值；`sk-xxx` 占位按未配置处理。
+- **成本阈值告警**：`scripts/llm_cost_alert.py` 读取 `logs/llm_calls.jsonl`，支持 `--daily-budget` / `--total-budget`（元）与 `--json`；退出码 `0` 未超阈值、`2` 至少一个阈值被超过、`1` 输入错误。按 `--tz-offset-hours`（默认 `+8`）归日，`cost > budget` 才告警；未登记价格的模型只计 token，在 `unpriced_calls` / `warnings` 中提示。
+- **口径**：费用是**本地估算，不是云账单**——按 `agent_runtime.costs.MODEL_PRICE` 静态单价折算，未登记模型不计费用；告警是本地脚本退出码/JSON，没有接云监控平台。
+- **本地跑法**：
+
+```powershell
+.\.venv\Scripts\python.exe scripts\check_config.py
+.\.venv\Scripts\python.exe scripts\llm_cost_alert.py --daily-budget 1 --total-budget 20
+```
 
 ## 新增业务 Agent
 
