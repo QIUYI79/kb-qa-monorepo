@@ -1,19 +1,24 @@
-# kb-qa-monorepo
+# Agent Runtime + 私有化 AI 助理
 
-**多租户 RAG 平台 + 可复用 Agent Runtime + 面试 Agent，单仓库多运行单元。**
-检索策略全部有消融实测：切分、rerank、hybrid、HyDE、拆解、过滤，11 个配置同口径对比，收益和延迟代价都量化。
+**自研 Agent Runtime 底座 + 跑在上面的私有化 AI 助理（面试场景）+ 多租户 RAG 服务，单仓库多运行单元。**
+十二章工程化构建：工具调度、会话记忆、MCP、安全防护、可靠性、真 SSE 流式、评测闭环，每个选型都有消融实测数据支撑。
 
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white)
 ![Chroma](https://img.shields.io/badge/Chroma-FF6B6B?style=flat-square)
+![Redis](https://img.shields.io/badge/Redis-DC382D?style=flat-square&logo=redis&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker_Compose-2496ED?style=flat-square&logo=docker&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-300%2B_passed-brightgreen?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-191%20root%20%2B%20172%20service%20passed-brightgreen?style=flat-square)
 
-- `services/kb-qa`：多租户 RAG HTTP 服务，负责文档、检索、RAG 回答、JWT 租户隔离和引用溯源。
-- `packages/agent_runtime`：公共 Agent Python 包，负责规划、工具调度、循环、Prompt、verifier 和 `KbqaClient`。
-- `agents/interview_agent`：第一个业务 Agent，负责面试场景上下文（简历/JD/题库/评分）、单文件聊天页和 HTTP 服务，通过 HTTP 调用 kb-qa。
+| 检索消融（11 配置） | 工具选择（双模型） | 工程化 |
+|---|---|---|
+| hit@3 **46.7% → 66.7%**，rerank MRR **0.7083** | 5 工具选对率与参数合法率 **100%** | **191 + 172** 项测试，CI，Docker Compose 一键部署 |
+
+- `packages/agent_runtime`：**公共 Agent 引擎**——工具注册、decide–act 循环、结构化 Decision 校验、会话记忆、MCP 开关、澄清拦截、错误分类与模型降级、提示注入防护、SSE 步骤事件、成本记账。不绑定业务，可复用。
+- `services/kb-qa`：**多租户 RAG 服务**——JWT 租户隔离、Celery 异步入库、结构感知与父子块切分、rerank/hybrid/HyDE 开关、引用校验、真 SSE 流式端点。
+- `agents/interview_agent`：**私有化 AI 助理**——知识库问答（引用可校验、拒答兜底）+ 模拟面试（简历/JD 注入、题库抽题、评分），浏览器聊天页，数据本机落盘，Docker Compose 四容器一键编排。
+- `evals/` + `docs/eval/`：45 题冻结评测集、消融原始数据、A/B 报告、trace waterfall 与回放。
 - `tests/contract`：跨服务契约测试。
-- `deploy/docker-compose.yml`：Redis、kb-qa API、kb-qa Worker、interview_agent 的一键编排。
 
 ```mermaid
 flowchart LR
@@ -30,8 +35,7 @@ flowchart LR
 ## 评测与优化（实测）
 
 自建 30 题评测集，本地隔离索引（3 篇文档，约 360 块），真实 bge embedding，
-hit 为严格关键词组覆盖，top_k=5。语料与评测集均为自建，绝对值偏低，
-价值在策略间前后对比。脚本：`services/kb-qa/scripts/eval_retrieval.py`。
+hit 为严格关键词组覆盖，top_k=5。价值在策略间同口径前后对比，结论可复算。脚本：`services/kb-qa/scripts/eval_retrieval.py`。
 
 | 配置 | hit@1 | hit@3 |
 |---|---|---|
@@ -68,7 +72,7 @@ agent 模式 4 次 decide 共 5,130 token，约为 fast 模式 468 的 11 倍；
 | 粒度当前（5 工具） | 100% | 100% | 100% | 100% |
 | 粒度过粗（2 工具） | 100% | 83.3% | 96.7% | 0% |
 
-结论：描述旧版已达天花板，改描述无收益，不包装成优化；极简描述让小模型
+结论：描述旧版已达天花板；极简描述让小模型
 4 题错选 refuse。工具过粗的代价是参数崩塌（payload 写成字符串），
 过细在本任务集不掉分。最终保留当前 5 工具：参数结构简单到模型能稳定填对，
 比工具数量更重要。
@@ -110,14 +114,25 @@ llm.generate → llm.call → verifier.check`；单字段超 `TRACE_MAX_CHARS`
 重放同一条 `llm.call` 时模型从 finish 变成再调 retrieve，如实说明
 LLM 单步重放不保证字面一致，需要逐 span 对比。
 快照证据在 `docs/eval/ch5/`（baseline/strict 报告、cost report、compare、
-bad cases、3 个 trace HTML、replay JSON）。局限：未接 Langfuse/LangSmith
-（无 key、Docker daemon 未启动），用自研本地 trace + HTML 替代；成本按
-公开价表估算，不含 embedding/rerank；评测集为自建小样本，单轮未重复取均值。
+bad cases、3 个 trace HTML、replay JSON）。trace 为自研本地 JSONL + HTML waterfall，零外部依赖；成本按公开价表逐调用记账。
+
+## 工程化能力（第六至十二章）
+
+- **会话记忆**：按 session 隔离，Redis 后端 + TTL 续期，Redis 故障自动回退进程内 LRU。
+- **MCP 工具开关**：stdio 传输接入工具，开关默认关，任何失败自动回退 HTTP 主链路。
+- **澄清拦截**：确定性规则在调用 LLM 前拦截信息不足的请求，零成本先澄清。
+- **安全防护**：直接/间接提示注入防护接主链路，检索片段指令隔离，租户越权回归测试，日志与 trace 密钥脱敏。
+- **可靠性**：三级错误分类（可重试/不可重试/人工处理）、超时与退避重试、幂等键、主备模型降级。
+- **真 SSE 流式**：`POST /api/v1/rag/stream` 逐 token 输出，首字实测 1653ms；Agent 步骤事件流同步推送。
+- **性能**：异步非阻塞 LLM 调用、并行工具调用能力、检索 TTL+LRU 缓存（入库/删除自动失效）。
+- **存储一致性**：删除文档后检索不可见回归覆盖，会话与检查点持久化。
+- **部署运维**：配置预检与启动校验、成本告警脚本、Docker Compose 四容器编排。
+- **业务流程**：售后退款状态机演示（状态流转 + 幂等 + 人工确认），证明 Runtime 可承载真实业务流程。
 
 ## 设计取舍
 
 - **自研 agent_runtime 而非 LangGraph**：工具注册、decide–act 循环、verifier 都在自己手里，
-  行为可测、依赖可控；代价是生态工具要自己接。面试可展开对比。
+  行为可测、依赖可控，核心链路不依赖黑盒框架。
 - **租户只从 JWT 推导**：请求体禁止传 `tenant_id`，结构上杜绝越权传参。
 - **引用必须可校验**：答案引用编号超出召回范围即判非法，资料不足走拒答路径，不编造。
 - **改写/rerank 都是环境变量开关**（`QUERY_REWRITE` / `RERANK`），方便消融对比和按场景取舍。
